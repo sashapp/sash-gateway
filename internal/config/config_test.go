@@ -67,6 +67,26 @@ func TestLoadAcceptsPublishedKeySet(t *testing.T) {
 	if cfg.PairingSecret != pairingSecret {
 		t.Errorf("PairingSecret not carried through")
 	}
+	if cfg.ListenAddr != DefaultListenAddr {
+		t.Errorf("ListenAddr = %q, want the default %q", cfg.ListenAddr, DefaultListenAddr)
+	}
+}
+
+func TestLoadAcceptsListenAddr(t *testing.T) {
+	for _, addr := range []string{":9000", "0.0.0.0:443", "[::]:8080", "localhost:1"} {
+		t.Run(addr, func(t *testing.T) {
+			env := validEnv()
+			env[EnvListenAddr] = addr
+
+			cfg, err := load(env)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.ListenAddr != addr {
+				t.Errorf("ListenAddr = %q, want %q", cfg.ListenAddr, addr)
+			}
+		})
+	}
 }
 
 func TestLoadAcceptsPinnedKey(t *testing.T) {
@@ -160,6 +180,11 @@ func TestLoadRefusesUnusableValues(t *testing.T) {
 		{"pinned key garbled", EnvIssuerKey, "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n", "is not a well-formed public key"},
 		{"pinned key not ed25519", EnvIssuerKey, ecdsaPub, "must be an Ed25519 public key"},
 		{"pinned key with a second block", EnvIssuerKey, ed25519Key + ed25519Key, "must hold exactly one PEM block"},
+		{"listen addr without port", EnvListenAddr, "localhost", "must be a host and port"},
+		{"listen addr with empty port", EnvListenAddr, "localhost:", "must name a port"},
+		{"listen addr with port 0", EnvListenAddr, ":0", "must name a port"},
+		{"listen addr with named port", EnvListenAddr, ":http", "must name a port"},
+		{"listen addr with port out of range", EnvListenAddr, ":65536", "must name a port"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -9,7 +9,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 )
 
 // The environment variables the gateway is configured through.
@@ -19,7 +21,11 @@ const (
 	EnvIssuerKeysURL  = "SASH_GATEWAY_ISSUER_KEYS_URL"
 	EnvIssuerKey      = "SASH_GATEWAY_ISSUER_KEY"
 	EnvPairingSecret  = "SASH_GATEWAY_PAIRING_SECRET"
+	EnvListenAddr     = "SASH_GATEWAY_LISTEN_ADDR"
 )
+
+// DefaultListenAddr is where the gateway listens when EnvListenAddr is not set.
+const DefaultListenAddr = ":8080"
 
 // Config is a configuration the gateway can run with. Load only ever returns one whose every
 // value has been checked.
@@ -39,6 +45,10 @@ type Config struct {
 	// PairingSecret is the single-use secret the sharer's app issued for enrolling this gateway,
 	// presented back to the Sash Server when it probes the gateway.
 	PairingSecret string
+
+	// ListenAddr is the host and port the gateway serves plain HTTP on. TLS is terminated in front
+	// of it, by the reverse proxy the sharer already exposes to the internet.
+	ListenAddr string
 }
 
 // IssuerKeySource is where the lease verification keys come from: either the URL the Sash
@@ -73,6 +83,10 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.PairingSecret, err = credential(getenv(EnvPairingSecret)); err != nil {
 		errs = append(errs, fmt.Errorf("%s %w", EnvPairingSecret, err))
+	}
+
+	if cfg.ListenAddr, err = listenAddr(getenv(EnvListenAddr)); err != nil {
+		errs = append(errs, fmt.Errorf("%s %w", EnvListenAddr, err))
 	}
 
 	if len(errs) > 0 {
@@ -116,6 +130,23 @@ func credential(raw string) (string, error) {
 		if c := raw[i]; c <= ' ' || c > '~' {
 			return "", errors.New("must be printable ASCII without whitespace")
 		}
+	}
+	return raw, nil
+}
+
+// listenAddr accepts a host and port, or a port alone as ":8080", and falls back to
+// DefaultListenAddr when unset. The port must be given, because a port chosen by the system could
+// not be put behind a reverse proxy.
+func listenAddr(raw string) (string, error) {
+	if raw == "" {
+		return DefaultListenAddr, nil
+	}
+	_, port, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", errors.New(`must be a host and port, such as ":8080"`)
+	}
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return "", errors.New("must name a port from 1 to 65535")
 	}
 	return raw, nil
 }
