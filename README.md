@@ -3,7 +3,8 @@
 A small gateway that sits in front of a [StashApp](https://github.com/stashapp/stash) server, so that
 a Stash library can be reached from the internet **without exposing StashApp itself**.
 
-> **Status: under construction.** Nothing here serves traffic yet. Do not deploy it.
+> **Status: under construction.** It answers its identity endpoint and refuses everything else; it
+> serves no media yet. Do not deploy it.
 
 ## Why it exists
 
@@ -57,6 +58,28 @@ key and pairing secret never end up in a log.
 | `SASH_GATEWAY_PAIRING_SECRET` | yes | The pairing secret the Sash app shows you when you share your stash. |
 | `SASH_GATEWAY_ISSUER_KEYS_URL` | one of these two | The `https` address where the Sash Server publishes its lease keys. Keys are fetched from it, so the Sash Server can rotate them without you changing anything. |
 | `SASH_GATEWAY_ISSUER_KEY` | | Instead of the URL: a single Ed25519 public key in PEM form to trust. It does not follow key rotation; it is meant for testing. |
+| `SASH_GATEWAY_LISTEN_ADDR` | no | Where the gateway listens for plain HTTP, e.g. `:8080` (the default) or `127.0.0.1:8080`. Put your TLS-terminating reverse proxy in front of it. |
+
+## Identity endpoint
+
+`GET /.well-known/sash-gateway?challenge=<challenge>` is the only request the gateway answers without
+a lease. The Sash Server sends it when you enroll the gateway and whenever it checks the gateway is
+still up. The challenge is 22 to 128 base64url characters, fresh for every probe, and must be the only
+query parameter. The answer is
+
+```json
+{"peer": "<peer id>", "proof": "<proof>", "version": "<tag>"}
+```
+
+where, with `secret` being `SASH_GATEWAY_PAIRING_SECRET` and every value unpadded base64url:
+
+- `peer` is `SHA-256("sash-gateway peer" || 0x00 || secret)`, the id leases name this gateway by;
+- `proof` is `HMAC-SHA256(key = secret, "sash-gateway pairing" || 0x00 || challenge)`, which shows the
+  gateway holds the secret without sending it;
+- `version` is the public tag the gateway was built from, or `dev` for any other build.
+
+The pairing secret itself is never sent. Every other request needs a lease, or your api key when the
+owner pass-through is on; the identity path is matched exactly, so no other spelling of it is answered.
 
 ## Building
 
