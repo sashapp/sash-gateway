@@ -1,0 +1,220 @@
+package config
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
+	"strings"
+	"testing"
+)
+
+const (
+	apiKey        = "stash-api-key-value"
+	pairingSecret = "pairing-secret-value"
+)
+
+func publicKeyPEM(t *testing.T, key any) string {
+	t.Helper()
+	der, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		t.Fatalf("marshal public key: %v", err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+}
+
+func ed25519PEM(t *testing.T) (ed25519.PublicKey, string) {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	return pub, publicKeyPEM(t, pub)
+}
+
+func validEnv() map[string]string {
+	return map[string]string{
+		EnvStashAppURL:    "http://stash:9999",
+		EnvStashAppAPIKey: apiKey,
+		EnvIssuerKeysURL:  "https://sash-server.example/v2/share/keys",
+		EnvPairingSecret:  pairingSecret,
+	}
+}
+
+func load(env map[string]string) (Config, error) {
+	return Load(func(name string) string { return env[name] })
+}
+
+func TestLoadAcceptsPublishedKeySet(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.StashAppURL.String(); got != "http://stash:9999" {
+		t.Errorf("StashAppURL = %q", got)
+	}
+	if cfg.StashAppAPIKey != apiKey {
+		t.Errorf("StashAppAPIKey not carried through")
+	}
+	if got := cfg.IssuerKeys.URL.String(); got != "https://sash-server.example/v2/share/keys" {
+		t.Errorf("IssuerKeys.URL = %q", got)
+	}
+	if cfg.IssuerKeys.Pinned != nil {
+		t.Errorf("IssuerKeys.Pinned set alongside the URL")
+	}
+	if cfg.PairingSecret != pairingSecret {
+		t.Errorf("PairingSecret not carried through")
+	}
+}
+
+func TestLoadAcceptsPinnedKey(t *testing.T) {
+	pub, pemKey := ed25519PEM(t)
+	env := validEnv()
+	delete(env, EnvIssuerKeysURL)
+	env[EnvIssuerKey] = pemKey
+
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !pub.Equal(cfg.IssuerKeys.Pinned) {
+		t.Errorf("IssuerKeys.Pinned is not the configured key")
+	}
+	if cfg.IssuerKeys.URL != nil {
+		t.Errorf("IssuerKeys.URL set alongside the pinned key")
+	}
+}
+
+func TestLoadAcceptsStashAppWithoutAPIKey(t *testing.T) {
+	env := validEnv()
+	delete(env, EnvStashAppAPIKey)
+
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.StashAppAPIKey != "" {
+		t.Errorf("StashAppAPIKey = %q, want none", cfg.StashAppAPIKey)
+	}
+}
+
+func TestLoadRefusesMissingValues(t *testing.T) {
+	for _, name := range []string{EnvStashAppURL, EnvIssuerKeysURL, EnvPairingSecret} {
+		t.Run(name, func(t *testing.T) {
+			env := validEnv()
+			delete(env, name)
+
+			_, err := load(env)
+			if err == nil {
+				t.Fatalf("Load succeeded without %s", name)
+			}
+			if !strings.Contains(err.Error(), name+" is not set") {
+				t.Errorf("error %q does not say %s is missing", err, name)
+			}
+		})
+	}
+}
+
+func TestLoadReportsEveryMissingValueAtOnce(t *testing.T) {
+	_, err := load(map[string]string{})
+	if err == nil {
+		t.Fatal("Load succeeded with an empty environment")
+	}
+	for _, name := range []string{EnvStashAppURL, EnvIssuerKeysURL, EnvPairingSecret} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("error %q does not name %s", err, name)
+		}
+	}
+	if strings.Contains(err.Error(), EnvStashAppAPIKey) {
+		t.Errorf("error %q reports the optional %s", err, EnvStashAppAPIKey)
+	}
+}
+
+func TestLoadRefusesUnusableValues(t *testing.T) {
+	_, ecdsaPub := mustECDSA(t)
+	_, ed25519Key := ed25519PEM(t)
+
+	tests := []struct {
+		name  string
+		env   string
+		value string
+		want  string
+	}{
+		{"stashapp url not a url", EnvStashAppURL, "http://[::1", "is not a URL"},
+		{"stashapp url relative", EnvStashAppURL, "stash:9999", "must be an http or https URL"},
+		{"stashapp url other scheme", EnvStashAppURL, "ftp://stash", "must be an http or https URL"},
+		{"stashapp url without host", EnvStashAppURL, "http:///graphql", "must name a host"},
+		{"stashapp url with credentials", EnvStashAppURL, "http://user:pw@stash:9999", "must not contain credentials"},
+		{"stashapp url with query", EnvStashAppURL, "http://stash:9999/?apikey=x", "must not have a query"},
+		{"api key with trailing newline", EnvStashAppAPIKey, apiKey + "\n", "must be printable ASCII"},
+		{"api key with space", EnvStashAppAPIKey, "two words", "must be printable ASCII"},
+		{"api key with non-ascii", EnvStashAppAPIKey, "schlüssel", "must be printable ASCII"},
+		{"pairing secret with control character", EnvPairingSecret, "abc\x00def", "must be printable ASCII"},
+		{"key set url over http", EnvIssuerKeysURL, "http://sash-server.example/keys", "must be an https URL"},
+		{"key set url without host", EnvIssuerKeysURL, "https:///keys", "must name a host"},
+		{"key set url with credentials", EnvIssuerKeysURL, "https://u:p@sash-server.example/keys", "must not contain credentials"},
+		{"pinned key not pem", EnvIssuerKey, "MCowBQYDK2VwAyEA", "is not a PEM-encoded public key"},
+		{"pinned key wrong block", EnvIssuerKey, strings.Replace(ed25519Key, "PUBLIC KEY", "PRIVATE KEY", 2), `not "PRIVATE KEY"`},
+		{"pinned key garbled", EnvIssuerKey, "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n", "is not a well-formed public key"},
+		{"pinned key not ed25519", EnvIssuerKey, ecdsaPub, "must be an Ed25519 public key"},
+		{"pinned key with a second block", EnvIssuerKey, ed25519Key + ed25519Key, "must hold exactly one PEM block"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := validEnv()
+			if tt.env == EnvIssuerKey {
+				delete(env, EnvIssuerKeysURL)
+			}
+			env[tt.env] = tt.value
+
+			_, err := load(env)
+			if err == nil {
+				t.Fatalf("Load accepted %s=%q", tt.env, tt.value)
+			}
+			if msg := err.Error(); !strings.Contains(msg, tt.env) || !strings.Contains(msg, tt.want) {
+				t.Errorf("error %q does not name %s with %q", msg, tt.env, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadRefusesBothIssuerKeySources(t *testing.T) {
+	_, pemKey := ed25519PEM(t)
+	env := validEnv()
+	env[EnvIssuerKey] = pemKey
+
+	_, err := load(env)
+	if err == nil || !strings.Contains(err.Error(), "set exactly one") {
+		t.Fatalf("Load error = %v, want both issuer key sources refused", err)
+	}
+}
+
+func TestLoadNeverEchoesConfiguredValues(t *testing.T) {
+	env := map[string]string{
+		EnvStashAppURL:    "http://user:hunter2@stash:9999",
+		EnvStashAppAPIKey: apiKey + " ",
+		EnvIssuerKeysURL:  "http://issuer-secret-host/keys",
+		EnvPairingSecret:  pairingSecret + "\n",
+	}
+
+	_, err := load(env)
+	if err == nil {
+		t.Fatal("Load accepted an unusable configuration")
+	}
+	for _, leaked := range []string{"hunter2", apiKey, pairingSecret, "issuer-secret-host"} {
+		if strings.Contains(err.Error(), leaked) {
+			t.Errorf("error %q contains the configured value %q", err, leaked)
+		}
+	}
+}
+
+func mustECDSA(t *testing.T) (*ecdsa.PrivateKey, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
+	}
+	return key, publicKeyPEM(t, &key.PublicKey)
+}

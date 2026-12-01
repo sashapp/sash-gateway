@@ -10,6 +10,13 @@ linters:
     - noctx
     - revive
     - unconvert
+  exclusions:
+    rules:
+      # Tests are made of fake credentials.
+      - path: _test\.go
+        linters:
+          - gosec
+        text: G101
 
 formatters:
   enable:

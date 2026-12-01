@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/sashapp/sash-gateway/internal/config"
 	"github.com/sashapp/sash-gateway/internal/version"
 )
 
@@ -16,6 +17,12 @@ func main() {
 	if *showVersion {
 		fmt.Println(version.Version)
 		return
+	}
+
+	if _, err := config.Load(os.Getenv); err != nil {
+		fmt.Fprintln(os.Stderr, "sash-gateway "+version.Version+": refusing to start, the configuration is unusable:")
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
 
 	fmt.Fprintln(os.Stderr, "sash-gateway "+version.Version+": serving is not implemented yet")
