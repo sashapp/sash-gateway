@@ -44,6 +44,20 @@ request whether it may reach StashApp at all.
   only the public keys it verifies with. Taking over a gateway gives no access to any other gateway.
 - **It does not modify StashApp**, and needs no plugin and no particular StashApp version.
 
+## Configuration
+
+The gateway is configured through its environment. It refuses to start while any value is missing or
+unusable, and lists every problem by variable name. It never repeats a configured value, so your api
+key and pairing secret never end up in a log.
+
+| Variable | Required | What it is |
+| --- | --- | --- |
+| `SASH_GATEWAY_STASHAPP_URL` | yes | Where the gateway reaches StashApp, e.g. `http://stash:9999`. An `http` or `https` URL, without credentials, query or fragment. Only the gateway should be able to reach it. |
+| `SASH_GATEWAY_STASHAPP_API_KEY` | no | StashApp's api key (*Settings → Security*), if StashApp has credentials configured. Leave it unset when StashApp has none and only the gateway can reach it. |
+| `SASH_GATEWAY_PAIRING_SECRET` | yes | The pairing secret the Sash app shows you when you share your stash. |
+| `SASH_GATEWAY_ISSUER_KEYS_URL` | one of these two | The `https` address where the Sash Server publishes its lease keys. Keys are fetched from it, so the Sash Server can rotate them without you changing anything. |
+| `SASH_GATEWAY_ISSUER_KEY` | | Instead of the URL: a single Ed25519 public key in PEM form to trust. It does not follow key rotation; it is meant for testing. |
+
 ## Building
 
 You need Go (the version is in `go.mod`) and `make`. One command lints, tests and builds:
