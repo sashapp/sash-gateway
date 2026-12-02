@@ -15,6 +15,8 @@ import (
 
 	"github.com/sashapp/sash-gateway/internal/config"
 	"github.com/sashapp/sash-gateway/internal/gateway"
+	"github.com/sashapp/sash-gateway/internal/lease"
+	"github.com/sashapp/sash-gateway/internal/proxy"
 	"github.com/sashapp/sash-gateway/internal/version"
 )
 
@@ -49,16 +51,22 @@ func main() {
 //
 // There is no write timeout, because a media stream legitimately runs for as long as the scene.
 func serve(cfg config.Config, logger *slog.Logger) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	server := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           gateway.New(cfg.PairingSecret, version.Version),
+		Addr: cfg.ListenAddr,
+		Handler: gateway.New(gateway.Config{
+			PairingSecret: cfg.PairingSecret,
+			Version:       version.Version,
+			Verifier:      lease.NewVerifier(issuerKeys(ctx, cfg.IssuerKeys, logger)),
+			StashApp:      proxy.New(cfg.StashAppURL, cfg.StashAppAPIKey, logger),
+			Logger:        logger,
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	failed := make(chan error, 1)
 	go func() {
@@ -82,4 +90,15 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// issuerKeys returns the keys leases are verified against: the pinned key, or the published key
+// set, which is then kept fresh in the background until ctx is done.
+func issuerKeys(ctx context.Context, source config.IssuerKeySource, logger *slog.Logger) lease.Keys {
+	if source.URL == nil {
+		return lease.Pinned(source.Pinned)
+	}
+	published := lease.NewPublished(source.URL, nil, logger)
+	go published.Run(ctx)
+	return published
 }

@@ -16,9 +16,7 @@ const (
 
 func serve(t *testing.T, req *http.Request) *httptest.ResponseRecorder {
 	t.Helper()
-	rec := httptest.NewRecorder()
-	New(pairingSecret, "v1.2.3").ServeHTTP(rec, req)
-	return rec
+	return newGateway(t).serve(req)
 }
 
 func TestIdentityIsAnsweredWithoutALease(t *testing.T) {
@@ -78,6 +76,9 @@ func TestIdentityIsTheOnlyRouteReachableWithoutALease(t *testing.T) {
 
 				if rec.Code != http.StatusUnauthorized {
 					t.Errorf("status = %d, want 401", rec.Code)
+				}
+				if reason := rec.Header().Get(RefusalHeader); reason != RefusalMissing {
+					t.Errorf("%s = %q, want %q", RefusalHeader, reason, RefusalMissing)
 				}
 				if location := rec.Header().Get("Location"); location != "" {
 					t.Errorf("redirected to %q", location)
