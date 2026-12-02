@@ -59,6 +59,8 @@ key and pairing secret never end up in a log.
 | `SASH_GATEWAY_ISSUER_KEYS_URL` | one of these two | The `https` address where the Sash Server publishes its lease keys. Keys are fetched from it, so the Sash Server can rotate them without you changing anything. |
 | `SASH_GATEWAY_ISSUER_KEY` | | Instead of the URL: a single Ed25519 public key in PEM form to trust. It does not follow key rotation; it is meant for testing. |
 | `SASH_GATEWAY_LISTEN_ADDR` | no | Where the gateway listens for plain HTTP, e.g. `:8080` (the default) or `127.0.0.1:8080`. Put your TLS-terminating reverse proxy in front of it. |
+| `SASH_GATEWAY_MAX_STREAMS` | no | How many viewers may stream from you at once: a whole number from 1 to 1000, or `unlimited`. Defaults to `2`. |
+| `SASH_GATEWAY_MAX_BANDWIDTH_MBIT` | no | The upload rate, in megabits per second, that everything served on leases shares: a whole number from 1 to 100000, or `unlimited`. Defaults to `20`. |
 
 ## Identity endpoint
 
@@ -120,7 +122,7 @@ is never served on a lease.
 The payload names what the lease is for:
 
 ```json
-{"peer": "<peer id>", "scene": "42", "stashdb_scene": "<StashDB scene id>", "actions": ["stream", "sprite", "thumbnail-track"], "exp": 1796230800}
+{"peer": "<peer id>", "scene": "42", "stashdb_scene": "<StashDB scene id>", "actions": ["stream", "sprite", "thumbnail-track"], "exp": 1796230800, "limits": {"bytes": 8589934592, "requests": 4}}
 ```
 
 - `peer` is the [peer id](#identity-endpoint) of the one gateway the lease is addressed to. Any other
@@ -134,6 +136,10 @@ The payload names what the lease is for:
   past `exp`, so that a gateway clock running slightly ahead does not refuse a lease just issued.
   Expiry is checked on each request as it arrives, so a stream that started before the expiry is
   not cut off.
+- `limits` states what the lease may use: `bytes` is how many bytes of media it may transfer over
+  all its requests together, and `requests` how many of its requests may be in flight at once, at
+  most 64. Both are whole numbers of at least 1, written as plain digits. A lease without them is
+  invalid.
 
 | Action | Request |
 | --- | --- |
@@ -167,6 +173,30 @@ Any other parameter, a repeated one, an unusable value or a query that does not 
 `out-of-scope`. StashApp is sent the query rebuilt from the parameters that were checked, not the
 query as the client wrote it.
 
+### Caps
+
+The gateway bounds what you give away, on leases only. Your own use of StashApp, directly or
+through the owner pass-through, is never capped.
+
+- **A lease's bytes.** Every response on a lease counts against its `bytes`, headers aside. A
+  response that would run past what is left is cut off at that byte and its connection aborted,
+  so the viewer sees a broken transfer rather than a short file; the lease is refused from then on.
+  A new lease starts with a fresh allowance.
+- **A lease's simultaneous requests.** A request beyond its `requests` is refused until one of the
+  lease's requests in flight ends.
+- **Simultaneous streams** (`SASH_GATEWAY_MAX_STREAMS`). A lease is streaming while at least one
+  of its `stream` requests is in flight, so the overlapping range requests a player makes while
+  seeking count as one stream, and its sprite, thumbnail and cover requests are never refused for
+  it. A lease that is not streaming is refused a stream while the cap is reached, until a stream
+  ends.
+- **Bandwidth** (`SASH_GATEWAY_MAX_BANDWIDTH_MBIT`). Everything served on leases is slowed so that
+  together it stays within the rate, with the leases taking turns in 32 KiB steps. It never refuses
+  anything: more viewers share the rate between them. It lets traffic run up to 100 ms ahead of the
+  rate, and banks no more than that while idle.
+
+A lease's own limits are checked before the stream cap, so a lease at its limits is told so rather
+than to wait for capacity.
+
 ### Refusals
 
 A refused request is answered with a `Sash-Refusal` header stating why, so a client can tell from the
@@ -178,8 +208,11 @@ response alone whether a fresh lease would help:
 | `invalid` | 401 | The lease is malformed, signed by a key the issuer does not publish, or forged. |
 | `out-of-scope` | 403 | The lease is genuine but addressed to another gateway, for another scene or for another action, or the request is not one any lease permits. |
 | `expired` | 401 | The lease is genuine and permits the request, but has expired. A fresh lease for the same scene will be served. |
+| `over-limit` | 429 | The lease is genuine, current and permits the request, but has transferred all the bytes it allows or has as many requests in flight as it permits. |
+| `capacity` | 503 | The lease would be served, but as many viewers are streaming as you permit. It is served again once a stream ends. |
 
-401 and 403 responses also carry a `WWW-Authenticate: Bearer` challenge, with `error="invalid_token"`
+`over-limit` and `capacity` carry no challenge, because the lease itself is fine. 401 and 403
+responses carry a `WWW-Authenticate: Bearer` challenge, with `error="invalid_token"`
 (for `invalid` and `expired`) or `error="insufficient_scope"` where one applies. Tell `expired` from
 `invalid` by `Sash-Refusal`, not by the challenge. A lease that is both expired and outside its scope
 is refused as `out-of-scope`, because a fresh lease would not help.
