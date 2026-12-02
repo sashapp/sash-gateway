@@ -81,6 +81,49 @@ where, with `secret` being `SASH_GATEWAY_PAIRING_SECRET` and every value unpadde
 The pairing secret itself is never sent. Every other request needs a lease, or your api key when the
 owner pass-through is on; the identity path is matched exactly, so no other spelling of it is answered.
 
+## Running it with Docker
+
+Images are published to `ghcr.io/sashapp/sash-gateway` for `linux/amd64` and `linux/arm64`, tagged with
+the release version (`0.1.0`), its minor line (`0.1`) and `latest`. They are built only by this
+repository's [release workflow](.github/workflows/release.yml), only from a `v*.*.*` tag, and nothing
+else publishes there.
+
+The gateway has to reach StashApp, so run it on StashApp's Docker network (here `stash`, with StashApp
+answering as `stash` on port 9999):
+
+```sh
+docker run -d --name sash-gateway --restart unless-stopped \
+  --network stash -p 8080:8080 \
+  -e SASH_GATEWAY_STASHAPP_URL=http://stash:9999 \
+  -e SASH_GATEWAY_STASHAPP_API_KEY='<your StashApp api key, if it has one>' \
+  -e SASH_GATEWAY_PAIRING_SECRET='<the pairing secret the Sash app shows you>' \
+  -e SASH_GATEWAY_ISSUER_KEYS_URL='<the Sash Server lease key address>' \
+  ghcr.io/sashapp/sash-gateway:latest
+```
+
+`docker logs sash-gateway` shows `serving` with the version once it is up, or the list of configuration
+problems it refused to start over. To check that it answers:
+
+```sh
+curl "http://localhost:8080/.well-known/sash-gateway?challenge=$(openssl rand -base64 18 | tr '+/' '-_')"
+```
+
+The container runs as a non-root user on a distroless base, with nothing in it but the gateway and CA
+certificates.
+
+### Checking what you run
+
+Every image is labelled with the tag and the commit it was built from:
+
+```sh
+docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' \
+  ghcr.io/sashapp/sash-gateway:latest
+```
+
+`https://github.com/sashapp/sash-gateway/commit/<revision>` is the exact source of that image, and
+`https://github.com/sashapp/sash-gateway/tree/<version>` the tag it was released as. The `version` the
+identity endpoint answers is the same tag.
+
 ## Building
 
 You need Go (the version is in `go.mod`) and `make`. One command lints, tests and builds:
