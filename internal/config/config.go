@@ -22,10 +22,28 @@ const (
 	EnvIssuerKey      = "SASH_GATEWAY_ISSUER_KEY"
 	EnvPairingSecret  = "SASH_GATEWAY_PAIRING_SECRET"
 	EnvListenAddr     = "SASH_GATEWAY_LISTEN_ADDR"
+	EnvMaxStreams     = "SASH_GATEWAY_MAX_STREAMS"
+	EnvMaxBandwidth   = "SASH_GATEWAY_MAX_BANDWIDTH_MBIT"
 )
 
 // DefaultListenAddr is where the gateway listens when EnvListenAddr is not set.
 const DefaultListenAddr = ":8080"
+
+// The sharer's caps when they are not set: low enough that a gateway nobody tuned cannot fill a
+// residential uplink.
+const (
+	DefaultMaxStreams       = 2
+	DefaultMaxBandwidthMbit = 20
+)
+
+// Unlimited is the value that removes one of the sharer's caps.
+const Unlimited = "unlimited"
+
+// The largest values the sharer's caps accept, so that a typo cannot remove a cap by accident.
+const (
+	maxMaxStreams       = 1000
+	maxMaxBandwidthMbit = 100000
+)
 
 // Config is a configuration the gateway can run with. Load only ever returns one whose every
 // value has been checked.
@@ -49,6 +67,13 @@ type Config struct {
 	// ListenAddr is the host and port the gateway serves plain HTTP on. TLS is terminated in front
 	// of it, by the reverse proxy the sharer already exposes to the internet.
 	ListenAddr string
+
+	// MaxStreams is how many leases may stream at once, or 0 for any number.
+	MaxStreams int
+
+	// MaxBandwidth is the rate, in bytes per second, that the responses to every lease together
+	// are held to, or 0 for no limit.
+	MaxBandwidth int64
 }
 
 // IssuerKeySource is where the lease verification keys come from: either the URL the Sash
@@ -88,6 +113,14 @@ func Load(getenv func(string) string) (Config, error) {
 	if cfg.ListenAddr, err = listenAddr(getenv(EnvListenAddr)); err != nil {
 		errs = append(errs, fmt.Errorf("%s %w", EnvListenAddr, err))
 	}
+	if cfg.MaxStreams, err = capValue(getenv(EnvMaxStreams), DefaultMaxStreams, maxMaxStreams); err != nil {
+		errs = append(errs, fmt.Errorf("%s %w", EnvMaxStreams, err))
+	}
+	mbit, err := capValue(getenv(EnvMaxBandwidth), DefaultMaxBandwidthMbit, maxMaxBandwidthMbit)
+	if err != nil {
+		errs = append(errs, fmt.Errorf("%s %w", EnvMaxBandwidth, err))
+	}
+	cfg.MaxBandwidth = int64(mbit) * 1_000_000 / 8
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -149,6 +182,22 @@ func listenAddr(raw string) (string, error) {
 		return "", errors.New("must name a port from 1 to 65535")
 	}
 	return raw, nil
+}
+
+// capValue accepts a whole number from 1 to largest, or Unlimited, which it returns as 0, and falls
+// back to def when unset.
+func capValue(raw string, def, largest int) (int, error) {
+	switch raw {
+	case "":
+		return def, nil
+	case Unlimited:
+		return 0, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > largest || strconv.Itoa(n) != raw {
+		return 0, fmt.Errorf("must be a whole number from 1 to %d, or %q", largest, Unlimited)
+	}
+	return n, nil
 }
 
 func issuerKeySource(rawURL, rawKey string) (IssuerKeySource, error) {

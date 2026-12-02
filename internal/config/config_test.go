@@ -89,6 +89,48 @@ func TestLoadAcceptsListenAddr(t *testing.T) {
 	}
 }
 
+func TestLoadDefaultsTheSharersCaps(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.MaxStreams != 2 {
+		t.Errorf("MaxStreams = %d, want 2", cfg.MaxStreams)
+	}
+	if cfg.MaxBandwidth != 2_500_000 {
+		t.Errorf("MaxBandwidth = %d bytes per second, want 20 Mbit/s", cfg.MaxBandwidth)
+	}
+}
+
+func TestLoadAcceptsTheSharersCaps(t *testing.T) {
+	tests := []struct {
+		streams, bandwidth string
+		wantStreams        int
+		wantBandwidth      int64
+	}{
+		{"1", "1", 1, 125_000},
+		{"1000", "100000", 1000, 12_500_000_000},
+		{"5", "50", 5, 6_250_000},
+		{Unlimited, Unlimited, 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.streams+"/"+tt.bandwidth, func(t *testing.T) {
+			env := validEnv()
+			env[EnvMaxStreams] = tt.streams
+			env[EnvMaxBandwidth] = tt.bandwidth
+
+			cfg, err := load(env)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.MaxStreams != tt.wantStreams || cfg.MaxBandwidth != tt.wantBandwidth {
+				t.Errorf("caps = %d streams, %d bytes per second; want %d, %d",
+					cfg.MaxStreams, cfg.MaxBandwidth, tt.wantStreams, tt.wantBandwidth)
+			}
+		})
+	}
+}
+
 func TestLoadAcceptsPinnedKey(t *testing.T) {
 	pub, pemKey := ed25519PEM(t)
 	env := validEnv()
@@ -185,6 +227,18 @@ func TestLoadRefusesUnusableValues(t *testing.T) {
 		{"listen addr with port 0", EnvListenAddr, ":0", "must name a port"},
 		{"listen addr with named port", EnvListenAddr, ":http", "must name a port"},
 		{"listen addr with port out of range", EnvListenAddr, ":65536", "must name a port"},
+		{"max streams zero", EnvMaxStreams, "0", "must be a whole number from 1 to 1000"},
+		{"max streams negative", EnvMaxStreams, "-1", "must be a whole number"},
+		{"max streams too large", EnvMaxStreams, "1001", "must be a whole number"},
+		{"max streams with a sign", EnvMaxStreams, "+2", "must be a whole number"},
+		{"max streams with a leading zero", EnvMaxStreams, "02", "must be a whole number"},
+		{"max streams fractional", EnvMaxStreams, "1.5", "must be a whole number"},
+		{"max streams with a space", EnvMaxStreams, " 2", "must be a whole number"},
+		{"max streams in capitals", EnvMaxStreams, "UNLIMITED", "must be a whole number"},
+		{"max bandwidth zero", EnvMaxBandwidth, "0", "must be a whole number from 1 to 100000"},
+		{"max bandwidth too large", EnvMaxBandwidth, "100001", "must be a whole number"},
+		{"max bandwidth with a unit", EnvMaxBandwidth, "20M", "must be a whole number"},
+		{"max bandwidth fractional", EnvMaxBandwidth, "2.5", "must be a whole number"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
