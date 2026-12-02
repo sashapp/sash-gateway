@@ -3,7 +3,6 @@
 package gateway
 
 import (
-	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -68,7 +67,8 @@ type Config struct {
 // The identity endpoint is the one route it answers without credentials. A request carrying a
 // lease takes the lease path: the lease must verify, be addressed to this gateway, cover the scene
 // the request names, permit the media action it asks for and not have expired, and only then is
-// the request forwarded to StashApp, without the lease. Expiry is checked after scope, so that a
+// the request forwarded to StashApp, without the lease and with its query rebuilt from the
+// parameters that media route accepts. Expiry is checked after scope, so that a
 // lease a fresh one could not replace is never reported as merely expired. Every other request is refused with a RefusalHeader
 // and reaches nothing behind the gateway. A request carrying an ApiKey header is refused even with
 // a lease, so that the owner's credential is never ignored in favour of one.
@@ -110,11 +110,9 @@ func New(cfg Config) http.Handler {
 			return
 		}
 
-		scene, action, ok := mediaRequest(r)
-		if !ok {
-			err = errors.New("the request is not one a lease can permit")
-		} else {
-			err = claims.Permit(peer, scene, action)
+		media, err := parseMediaRequest(r)
+		if err == nil {
+			err = claims.Permit(peer, media.scene, media.action)
 		}
 		if err != nil {
 			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
@@ -128,6 +126,8 @@ func New(cfg Config) http.Handler {
 		}
 
 		r.Header.Del("Authorization")
+		r.URL.RawQuery = media.query
+		r.URL.ForceQuery = false
 		cfg.StashApp.ServeHTTP(w, r)
 	})
 }

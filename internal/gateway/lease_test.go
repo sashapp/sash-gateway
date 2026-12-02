@@ -25,10 +25,27 @@ var issued = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 // lifetime is how long after issued the test leases expire.
 const lifetime = 4 * time.Hour
 
-// allActions are the actions of every media route, in mediaRoutes' order.
+// allActions are the actions of every media route.
 var allActions = []lease.Action{
 	lease.ActionStream, lease.ActionPreview, lease.ActionAnimatedPreview, lease.ActionSprite,
 	lease.ActionThumbnailTrack, lease.ActionChapterTrack, lease.ActionCaptions, lease.ActionCover,
+}
+
+// allowlisted is one request for each media route on scene, as a client playing and scrubbing it
+// makes it, and the action that request needs. It is written out rather than taken from
+// mediaRoutes, so that a wrong entry there fails these tests instead of being tested against itself.
+var allowlisted = []struct {
+	target string
+	action lease.Action
+}{
+	{"/scene/" + scene + "/stream", lease.ActionStream},
+	{"/scene/" + scene + "/preview", lease.ActionPreview},
+	{"/scene/" + scene + "/webp", lease.ActionAnimatedPreview},
+	{"/scene/" + scene + "/vtt/sprite", lease.ActionSprite},
+	{"/scene/" + scene + "/vtt/thumbs", lease.ActionThumbnailTrack},
+	{"/scene/" + scene + "/vtt/chapter", lease.ActionChapterTrack},
+	{"/scene/" + scene + "/caption?lang=en&type=vtt", lease.ActionCaptions},
+	{"/scene/" + scene + "/screenshot", lease.ActionCover},
 }
 
 // testGateway is the gateway's handler in front of a StashApp that records what reaches it,
@@ -126,13 +143,12 @@ func (g *testGateway) assertRefused(rec *httptest.ResponseRecorder, status int, 
 }
 
 func TestALeaseIsServedForEachActionItPermits(t *testing.T) {
-	for path, action := range mediaRoutes {
-		t.Run(path, func(t *testing.T) {
+	for _, tt := range allowlisted {
+		t.Run(tt.target, func(t *testing.T) {
 			g := newGateway(t)
-			token := g.sign(claims(action))
-			target := "/scene/" + scene + path
+			token := g.sign(claims(tt.action))
 
-			rec := g.serve(get(t, target, token))
+			rec := g.serve(get(t, tt.target, token))
 
 			if rec.Code != http.StatusOK || rec.Body.String() != "media" {
 				t.Fatalf("status = %d, body %q", rec.Code, rec.Body)
@@ -140,7 +156,7 @@ func TestALeaseIsServedForEachActionItPermits(t *testing.T) {
 			if len(g.upstream) != 1 {
 				t.Fatalf("%d requests reached StashApp, want 1", len(g.upstream))
 			}
-			if got := g.upstream[0].URL.Path; got != "/scene/"+scene+path {
+			if got := g.upstream[0].URL.RequestURI(); got != tt.target {
 				t.Errorf("StashApp was asked for %q", got)
 			}
 			if got := g.upstream[0].Header.Get("Authorization"); got != "" {
@@ -153,14 +169,14 @@ func TestALeaseIsServedForEachActionItPermits(t *testing.T) {
 func TestALeaseIsServedWithEveryActionItPermits(t *testing.T) {
 	g := newGateway(t)
 	token := g.sign(claims(allActions...))
-	for path := range mediaRoutes {
-		rec := g.serve(get(t, "/scene/"+scene+path, token))
+	for _, tt := range allowlisted {
+		rec := g.serve(get(t, tt.target, token))
 		if rec.Code != http.StatusOK {
-			t.Errorf("%s: status = %d", path, rec.Code)
+			t.Errorf("%s: status = %d", tt.target, rec.Code)
 		}
 	}
-	if len(g.upstream) != len(mediaRoutes) {
-		t.Errorf("%d requests reached StashApp, want %d", len(g.upstream), len(mediaRoutes))
+	if len(g.upstream) != len(allowlisted) {
+		t.Errorf("%d requests reached StashApp, want %d", len(g.upstream), len(allowlisted))
 	}
 }
 
@@ -223,18 +239,18 @@ func TestALeaseAddressedToAnotherPeerIsRefused(t *testing.T) {
 }
 
 func TestALeaseIsRefusedForAnActionItDoesNotPermit(t *testing.T) {
-	for path, action := range mediaRoutes {
-		t.Run(path, func(t *testing.T) {
+	for _, tt := range allowlisted {
+		t.Run(tt.target, func(t *testing.T) {
 			g := newGateway(t)
 			var others []lease.Action
 			for _, a := range allActions {
-				if a != action {
+				if a != tt.action {
 					others = append(others, a)
 				}
 			}
 			token := g.sign(claims(others...))
 
-			g.assertRefused(g.serve(get(t, "/scene/"+scene+path, token)), http.StatusForbidden, RefusalOutOfScope)
+			g.assertRefused(g.serve(get(t, tt.target, token)), http.StatusForbidden, RefusalOutOfScope)
 		})
 	}
 }
