@@ -3,8 +3,11 @@
 A small gateway that sits in front of a [StashApp](https://github.com/stashapp/stash) server, so that
 a Stash library can be reached from the internet **without exposing StashApp itself**.
 
-> **Status: under construction.** It answers its identity endpoint and refuses everything else; it
-> serves no media yet. Do not deploy it.
+> **Status: pre-release.** The gateway is complete, but the Sash Server side that enrolls gateways
+> and signs leases is still being built, so there is nothing to pair it with yet.
+
+**To run it, follow [DEPLOYING.md](DEPLOYING.md).** The rest of this README describes what the
+gateway does, for sharers who want to check it and for anyone writing a client or a lease issuer.
 
 ## Why it exists
 
@@ -57,7 +60,7 @@ key and pairing secret never end up in a log.
 | `SASH_GATEWAY_STASHAPP_API_KEY` | no | StashApp's api key (*Settings → Security*), if StashApp has credentials configured. Leave it unset when StashApp has none and only the gateway can reach it. |
 | `SASH_GATEWAY_PAIRING_SECRET` | yes | The pairing secret the Sash app shows you when you share your stash. |
 | `SASH_GATEWAY_ISSUER_KEYS_URL` | one of these two | The `https` address where the Sash Server publishes its lease keys. Keys are fetched from it, so the Sash Server can rotate them without you changing anything. |
-| `SASH_GATEWAY_ISSUER_KEY` | | Instead of the URL: a single Ed25519 public key in PEM form to trust. It does not follow key rotation; it is meant for testing. |
+| `SASH_GATEWAY_ISSUER_KEY` | | Instead of the URL: a single Ed25519 public key in PEM form to trust. It does not follow key rotation; it is meant for testing. In a Compose `env_file`, put it in double quotes across its lines. |
 | `SASH_GATEWAY_REVOCATIONS_URL` | with `SASH_GATEWAY_ISSUER_KEYS_URL` | The `https` address where the Sash Server publishes the leases it has revoked. Optional only with a pinned key, in which case revoked leases are served until they expire. |
 | `SASH_GATEWAY_LISTEN_ADDR` | no | Where the gateway listens for plain HTTP, e.g. `:8080` (the default) or `127.0.0.1:8080`. Put your TLS-terminating reverse proxy in front of it. |
 | `SASH_GATEWAY_MAX_STREAMS` | no | How many viewers may stream from you at once: a whole number from 1 to 1000, or `unlimited`. Defaults to `2`. |
@@ -210,6 +213,8 @@ through the owner pass-through, is never capped.
 - **A lease's bytes.** Every response on a lease counts against its `bytes`, headers aside. A
   response that would run past what is left is cut off at that byte and its connection aborted,
   so the viewer sees a broken transfer rather than a short file; the lease is refused from then on.
+  When the allowance runs out before anything of the response has been sent, a reverse proxy in
+  front may retry the request, and the viewer then sees the `over-limit` refusal instead.
   A new lease starts with a fresh allowance.
 - **A lease's simultaneous requests.** A request beyond its `requests` is refused until one of the
   lease's requests in flight ends.
@@ -270,8 +275,11 @@ and leave its api key as it is: the app already sends the key in an `ApiKey` hea
 - **Behind a reverse proxy, set `SASH_GATEWAY_TRUSTED_PROXIES`.** Otherwise every request seems to
   come from the proxy, and an attacker's wrong keys would lock you out along with them. With it set,
   the client is the rightmost `X-Forwarded-For` address that is not one of your proxies, so make sure
-  your proxy appends to that header (Caddy, nginx with `$proxy_add_x_forwarded_for` and Traefik all
-  do).
+  your proxy sets that header to the address it received the request from (Caddy and Traefik do;
+  nginx with `proxy_set_header X-Forwarded-For $remote_addr`). The proxy also has to see the
+  client's own address, which it does not inside Docker Desktop, or over IPv6 on an IPv4-only
+  Docker network; [DEPLOYING.md](DEPLOYING.md#reaching-your-own-stash-through-the-gateway) shows how
+  to check.
 - **It is off by default.** With it off, a request carrying an `ApiKey` header is refused without
   the key being looked at. If you already reach StashApp over a VPN or your LAN, leave it off.
 
@@ -285,6 +293,9 @@ because the pass-through would then have no credential at all.
 | `throttled` | 429 | Too many wrong keys from this client. `Retry-After` says how many seconds to wait. |
 
 ## Running it with Docker
+
+[DEPLOYING.md](DEPLOYING.md) is the full setup, with TLS, Compose and the owner pass-through. This is
+the bare container.
 
 Images are published to `ghcr.io/sashapp/sash-gateway` for `linux/amd64` and `linux/arm64`, tagged with
 the release version (`0.1.0`), its minor line (`0.1`) and `latest`. They are built only by this
