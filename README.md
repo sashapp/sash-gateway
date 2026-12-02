@@ -109,6 +109,56 @@ publishing the new one beside the old and dropping the old once no lease signed 
 valid. If a fetch fails, the gateway keeps the keys it already has, so it carries on verifying
 leases while the Sash Server is unreachable.
 
+### Presenting a lease
+
+A client sends the lease as `Authorization: Bearer <lease>`, never in the query string. The gateway
+removes it before forwarding the request to StashApp. A request that also carries an `ApiKey` header
+is never served on a lease.
+
+### What a lease permits
+
+The payload names what the lease is for:
+
+```json
+{"peer": "<peer id>", "scene": "42", "stashdb_scene": "<StashDB scene id>", "actions": ["stream", "sprite", "thumbnail-track"]}
+```
+
+- `peer` is the [peer id](#identity-endpoint) of the one gateway the lease is addressed to. Any other
+  gateway refuses it.
+- `scene` is the StashApp id of the one scene the lease covers, as a string of decimal digits with no
+  sign or leading zeros.
+- `actions` lists the media the lease permits on that scene. A name the gateway does not know
+  permits nothing.
+
+| Action | Request |
+| --- | --- |
+| `stream` | `GET /scene/<scene>/stream` |
+| `preview` | `GET /scene/<scene>/preview` |
+| `animated-preview` | `GET /scene/<scene>/webp` |
+| `sprite` | `GET /scene/<scene>/vtt/sprite` |
+| `thumbnail-track` | `GET /scene/<scene>/vtt/thumbs` |
+| `chapter-track` | `GET /scene/<scene>/vtt/chapter` |
+| `captions` | `GET /scene/<scene>/caption` |
+| `cover` | `GET /scene/<scene>/screenshot` |
+
+The gateway also lets `HEAD` through wherever it permits `GET`, though StashApp itself may answer it
+with 405. The path is compared exactly as sent: it is not cleaned or
+unescaped, so `/scene/042/stream`, `/scene/%34%32/stream` or `/scene/42//stream` match nothing.
+
+### Refusals
+
+A refused request is answered with a `Sash-Refusal` header stating why, so a client can tell from the
+response alone whether a fresh lease would help:
+
+| `Sash-Refusal` | Status | Meaning |
+| --- | --- | --- |
+| `missing` | 401 | The request carried no lease. |
+| `invalid` | 401 | The lease is malformed, signed by a key the issuer does not publish, or forged. |
+| `out-of-scope` | 403 | The lease is genuine but addressed to another gateway, for another scene or for another action, or the request is not one any lease permits. |
+
+401 and 403 responses also carry a `WWW-Authenticate: Bearer` challenge, with `error="invalid_token"`
+or `error="insufficient_scope"` where one applies.
+
 ## Running it with Docker
 
 Images are published to `ghcr.io/sashapp/sash-gateway` for `linux/amd64` and `linux/arm64`, tagged with
