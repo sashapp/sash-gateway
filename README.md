@@ -81,6 +81,34 @@ where, with `secret` being `SASH_GATEWAY_PAIRING_SECRET` and every value unpadde
 The pairing secret itself is never sent. Every other request needs a lease, or your api key when the
 owner pass-through is on; the identity path is matched exactly, so no other spelling of it is answered.
 
+## Leases
+
+A lease is a JSON Web Token in compact form, signed by the Sash Server with EdDSA over Ed25519
+(RFC 8037). Its header is exactly
+
+```json
+{"alg": "EdDSA", "typ": "JWT", "kid": "<key id>"}
+```
+
+with `typ` optional and no other member: a lease whose header holds `crit`, `jwk`, `jku` or anything
+else is refused. The `kid` is the RFC 7638 thumbprint of the signing key's JWK, so a pinned key needs
+no id of its own. A lease longer than 4096 bytes, or whose payload is not a JSON object, is refused.
+
+The keys come from `SASH_GATEWAY_ISSUER_KEYS_URL`, which answers a JSON Web Key Set:
+
+```json
+{"keys": [{"kty": "OKP", "crv": "Ed25519", "x": "<public key>", "kid": "<thumbprint>", "use": "sig", "alg": "EdDSA"}]}
+```
+
+`kid`, `use` and `alg` are optional; when present they must be the thumbprint, `sig` and `EdDSA`.
+Keys of any other type are skipped. A set where a key is malformed, has a `kid` that is not its
+thumbprint or carries private material is refused as a whole. The gateway fetches the set every 10
+minutes, and whenever a lease names a key it does not have (at most once a minute). It
+does not follow redirects. Each fetched set replaces the last, so the Sash Server rotates a key by
+publishing the new one beside the old and dropping the old once no lease signed with it is still
+valid. If a fetch fails, the gateway keeps the keys it already has, so it carries on verifying
+leases while the Sash Server is unreachable.
+
 ## Running it with Docker
 
 Images are published to `ghcr.io/sashapp/sash-gateway` for `linux/amd64` and `linux/arm64`, tagged with
