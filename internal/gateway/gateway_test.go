@@ -74,11 +74,17 @@ func TestIdentityIsTheOnlyRouteReachableWithoutALease(t *testing.T) {
 				}
 				rec := serve(t, req)
 
-				if rec.Code != http.StatusUnauthorized {
-					t.Errorf("status = %d, want 401", rec.Code)
+				// With the owner pass-through off, as it is by default, an api key is refused
+				// without being looked at.
+				status, want := http.StatusUnauthorized, RefusalMissing
+				if withKey {
+					status, want = http.StatusForbidden, RefusalOwnerDisabled
 				}
-				if reason := rec.Header().Get(RefusalHeader); reason != RefusalMissing {
-					t.Errorf("%s = %q, want %q", RefusalHeader, reason, RefusalMissing)
+				if rec.Code != status {
+					t.Errorf("status = %d, want %d", rec.Code, status)
+				}
+				if reason := rec.Header().Get(RefusalHeader); reason != want {
+					t.Errorf("%s = %q, want %q", RefusalHeader, reason, want)
 				}
 				if location := rec.Header().Get("Location"); location != "" {
 					t.Errorf("redirected to %q", location)

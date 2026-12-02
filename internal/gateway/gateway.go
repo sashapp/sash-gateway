@@ -6,12 +6,14 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sashapp/sash-gateway/internal/identity"
 	"github.com/sashapp/sash-gateway/internal/lease"
 	"github.com/sashapp/sash-gateway/internal/limits"
+	"github.com/sashapp/sash-gateway/internal/owner"
 	"github.com/sashapp/sash-gateway/internal/proxy"
 )
 
@@ -45,6 +47,18 @@ const (
 	// transferred all the bytes it allows or has as many requests in flight as it permits.
 	RefusalOverLimit = "over-limit"
 
+	// RefusalOwnerDisabled: the request carried an api key, but the sharer has not enabled the
+	// owner pass-through. The key was not looked at.
+	RefusalOwnerDisabled = "owner-disabled"
+
+	// RefusalWrongAPIKey: the request carried an api key that is not the one the gateway was
+	// configured with, or more than one.
+	RefusalWrongAPIKey = "wrong-api-key"
+
+	// RefusalThrottled: the client has presented wrong api keys too often, and must wait for as
+	// many seconds as Retry-After states before its key is looked at again.
+	RefusalThrottled = "throttled"
+
 	// RefusalCapacity: the lease would be served, but the gateway is at the cap its sharer set on
 	// simultaneous streams. It is served again once a stream ends.
 	RefusalCapacity = "capacity"
@@ -69,6 +83,10 @@ type Config struct {
 
 	// StashApp forwards a permitted request to StashApp.
 	StashApp http.Handler
+
+	// Owner checks the api key of requests on the owner pass-through, or is nil when the sharer
+	// has not enabled it.
+	Owner *owner.Guard
 
 	// Revocations tells which leases the issuer has revoked, or is nil to serve every lease on its
 	// signature alone.
@@ -110,9 +128,12 @@ type Revocations interface {
 // sharer's bandwidth, and is cut off, its connection aborted, at the byte where the allowance runs
 // out, so that the client sees a failed transfer rather than a short one.
 //
-// Every other request is refused with a RefusalHeader
-// and reaches nothing behind the gateway. A request carrying an ApiKey header is refused even with
-// a lease, so that the owner's credential is never ignored in favour of one.
+// A request carrying an ApiKey header takes the owner path instead, whether or not it also carries
+// a lease, so that the owner's credential is never ignored in favour of one. When the sharer has
+// enabled the pass-through and the key is the configured one, the request is forwarded to StashApp
+// as it is, with no allowlist, limit or cap; otherwise it is refused and nothing is forwarded.
+//
+// Every other request is refused with a RefusalHeader and reaches nothing behind the gateway.
 //
 // Paths are matched exactly as received: a request is not cleaned or redirected, so no other
 // spelling of a path is ever answered as that path.
@@ -130,7 +151,7 @@ func New(cfg Config) http.Handler {
 			return
 		}
 		if len(r.Header.Values(proxy.APIKeyHeader)) > 0 {
-			refuse(w, http.StatusUnauthorized, RefusalMissing, "a lease is required")
+			serveOwner(cfg, w, r)
 			return
 		}
 		token, ok := bearerToken(r.Header)
@@ -206,6 +227,29 @@ func New(cfg Config) http.Handler {
 	})
 }
 
+// serveOwner answers a request on the owner path: it forwards it to StashApp when the pass-through
+// is enabled and the request carries the configured api key, and refuses it otherwise.
+func serveOwner(cfg Config, w http.ResponseWriter, r *http.Request) {
+	if cfg.Owner == nil {
+		cfg.Logger.Info("refused an api key", "path", r.URL.Path, "error", "the owner pass-through is not enabled")
+		refuse(w, http.StatusForbidden, RefusalOwnerDisabled, "the owner pass-through is not enabled")
+		return
+	}
+	switch verdict, wait := cfg.Owner.Check(r, proxy.APIKeyHeader); verdict {
+	case owner.Match:
+		cfg.StashApp.ServeHTTP(w, r)
+	case owner.Throttled:
+		cfg.Logger.Warn("refused an api key", "path", r.URL.Path, "client", cfg.Owner.ClientAddr(r),
+			"error", "too many wrong api keys")
+		w.Header().Set("Retry-After", strconv.Itoa(int((wait+time.Second-1)/time.Second)))
+		refuse(w, http.StatusTooManyRequests, RefusalThrottled, "too many wrong api keys; try again later")
+	default:
+		cfg.Logger.Warn("refused an api key", "path", r.URL.Path, "client", cfg.Owner.ClientAddr(r),
+			"error", "it is not the configured one")
+		refuse(w, http.StatusUnauthorized, RefusalWrongAPIKey, "the api key is wrong")
+	}
+}
+
 // bearerToken returns the lease of a request that carries exactly one Authorization header of the
 // Bearer scheme, whose scheme name is matched without regard to case as HTTP requires.
 func bearerToken(h http.Header) (string, bool) {
@@ -230,6 +274,8 @@ func refuse(w http.ResponseWriter, status int, reason, explanation string) {
 		w.Header().Set("WWW-Authenticate", leaseScheme+` error="invalid_token"`)
 	case RefusalOutOfScope:
 		w.Header().Set("WWW-Authenticate", leaseScheme+` error="insufficient_scope"`)
+	case RefusalWrongAPIKey:
+		w.Header().Set("WWW-Authenticate", proxy.APIKeyHeader)
 	}
 	w.Header().Set(RefusalHeader, reason)
 	w.Header().Set("Cache-Control", "no-store")

@@ -18,6 +18,7 @@ import (
 	"github.com/sashapp/sash-gateway/internal/gateway"
 	"github.com/sashapp/sash-gateway/internal/lease"
 	"github.com/sashapp/sash-gateway/internal/limits"
+	"github.com/sashapp/sash-gateway/internal/owner"
 	"github.com/sashapp/sash-gateway/internal/proxy"
 	"github.com/sashapp/sash-gateway/internal/revocation"
 	"github.com/sashapp/sash-gateway/internal/version"
@@ -64,6 +65,7 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 			Version:       version.Version,
 			Verifier:      lease.NewVerifier(issuerKeys(ctx, cfg.IssuerKeys, logger)),
 			Revocations:   revocations(ctx, cfg.RevocationsURL, logger),
+			Owner:         ownerGuard(cfg),
 			StashApp:      proxy.New(cfg.StashAppURL, cfg.StashAppAPIKey, logger),
 			Logger:        logger,
 			MaxStreams:    cfg.MaxStreams,
@@ -77,7 +79,8 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 	failed := make(chan error, 1)
 	go func() {
 		logger.Info("serving", "version", version.Version, "address", cfg.ListenAddr,
-			"max_streams", cfg.MaxStreams, "max_bandwidth_bytes_per_second", cfg.MaxBandwidth)
+			"max_streams", cfg.MaxStreams, "max_bandwidth_bytes_per_second", cfg.MaxBandwidth,
+			"owner_passthrough", cfg.OwnerPassThrough, "trusted_proxies", len(cfg.TrustedProxies))
 		failed <- server.ListenAndServe()
 	}()
 
@@ -129,4 +132,13 @@ func revocations(ctx context.Context, u *url.URL, logger *slog.Logger) gateway.R
 	feed := revocation.NewFeed(u, nil, logger)
 	go feed.Run(ctx)
 	return feed
+}
+
+// ownerGuard returns the guard of the owner pass-through, or nil when the sharer has not enabled
+// it.
+func ownerGuard(cfg config.Config) *owner.Guard {
+	if !cfg.OwnerPassThrough {
+		return nil
+	}
+	return owner.NewGuard(cfg.StashAppAPIKey, cfg.TrustedProxies, nil)
 }

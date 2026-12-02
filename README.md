@@ -61,6 +61,8 @@ key and pairing secret never end up in a log.
 | `SASH_GATEWAY_REVOCATIONS_URL` | with `SASH_GATEWAY_ISSUER_KEYS_URL` | The `https` address where the Sash Server publishes the leases it has revoked. Optional only with a pinned key, in which case revoked leases are served until they expire. |
 | `SASH_GATEWAY_LISTEN_ADDR` | no | Where the gateway listens for plain HTTP, e.g. `:8080` (the default) or `127.0.0.1:8080`. Put your TLS-terminating reverse proxy in front of it. |
 | `SASH_GATEWAY_MAX_STREAMS` | no | How many viewers may stream from you at once: a whole number from 1 to 1000, or `unlimited`. Defaults to `2`. |
+| `SASH_GATEWAY_OWNER_PASSTHROUGH` | no | `true` to let requests carrying your StashApp api key through to StashApp unrestricted (see [Owner pass-through](#owner-pass-through)). Defaults to `false`. Needs `SASH_GATEWAY_STASHAPP_API_KEY`. |
+| `SASH_GATEWAY_TRUSTED_PROXIES` | no | The addresses of your reverse proxies, as a comma-separated list of IP addresses and CIDR prefixes such as `172.18.0.0/16`. The gateway believes their `X-Forwarded-For` header when telling the pass-through's clients apart. Defaults to none. |
 | `SASH_GATEWAY_MAX_BANDWIDTH_MBIT` | no | The upload rate, in megabits per second, that everything served on leases shares: a whole number from 1 to 100000, or `unlimited`. Defaults to `20`. |
 
 ## Identity endpoint
@@ -116,7 +118,7 @@ leases while the Sash Server is unreachable.
 
 A client sends the lease as `Authorization: Bearer <lease>`, never in the query string. The gateway
 removes it before forwarding the request to StashApp. A request that also carries an `ApiKey` header
-is never served on a lease.
+is never served on a lease: it takes the [owner path](#owner-pass-through) instead.
 
 ### What a lease permits
 
@@ -245,6 +247,42 @@ responses carry a `WWW-Authenticate: Bearer` challenge, with `error="invalid_tok
 `invalid` by `Sash-Refusal`, not by the challenge. A lease that is both expired and outside its scope
 is refused as `out-of-scope`, because a fresh lease would not help. A revoked lease is refused as
 `revoked` whatever it asks for.
+
+## Owner pass-through
+
+With `SASH_GATEWAY_OWNER_PASSTHROUGH=true`, the gateway is also your own way into StashApp, so
+StashApp never has to be exposed, even to you. Point the Sash app's StashApp address at the gateway
+and leave its api key as it is: the app already sends the key in an `ApiKey` header.
+
+- **A request carrying an `ApiKey` header takes the owner path**, whether or not it also carries a
+  lease. When the key is your StashApp api key, the request is forwarded to StashApp as it is:
+  GraphQL, mutations, every route. No allowlist, lease limit, stream cap or bandwidth cap applies.
+- **The header is the only credential.** StashApp's `apikey` query parameter is not accepted, and no
+  lease ever opens this path. StashApp's browser interface, which signs in with a cookie, is not
+  served.
+- **The gateway checks the key itself, before forwarding anything,** and compares it in constant
+  time. A wrong key, or more than one `ApiKey` header, is refused and nothing reaches StashApp, even
+  when a valid lease comes with it.
+- **Repeated wrong keys are throttled per client.** Five go unpunished; each one after that locks the
+  client out for twice as long as the last, from one second up to 15 minutes, during which its key
+  is not even looked at. The right key clears the count, and so does an hour without a wrong one. An
+  IPv6 client is counted by its /64.
+- **Behind a reverse proxy, set `SASH_GATEWAY_TRUSTED_PROXIES`.** Otherwise every request seems to
+  come from the proxy, and an attacker's wrong keys would lock you out along with them. With it set,
+  the client is the rightmost `X-Forwarded-For` address that is not one of your proxies, so make sure
+  your proxy appends to that header (Caddy, nginx with `$proxy_add_x_forwarded_for` and Traefik all
+  do).
+- **It is off by default.** With it off, a request carrying an `ApiKey` header is refused without
+  the key being looked at. If you already reach StashApp over a VPN or your LAN, leave it off.
+
+The gateway refuses to start with the pass-through on and no `SASH_GATEWAY_STASHAPP_API_KEY`,
+because the pass-through would then have no credential at all.
+
+| `Sash-Refusal` | Status | Meaning |
+| --- | --- | --- |
+| `owner-disabled` | 403 | The request carried an api key, but the pass-through is off. |
+| `wrong-api-key` | 401 | The api key is not yours, or the request carried more than one. Answered with `WWW-Authenticate: ApiKey`. |
+| `throttled` | 429 | Too many wrong keys from this client. `Retry-After` says how many seconds to wait. |
 
 ## Running it with Docker
 

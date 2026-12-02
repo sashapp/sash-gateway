@@ -182,6 +182,73 @@ func TestLoadRequiresTheRevocationFeedWithThePublishedKeySet(t *testing.T) {
 	}
 }
 
+func TestLoadLeavesTheOwnerPassThroughOffAndTrustsNoProxy(t *testing.T) {
+	cfg, err := load(validEnv())
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.OwnerPassThrough {
+		t.Error("the owner pass-through is on by default")
+	}
+	if cfg.TrustedProxies != nil {
+		t.Errorf("TrustedProxies = %v, want none", cfg.TrustedProxies)
+	}
+}
+
+func TestLoadReadsTheOwnerPassThroughSwitch(t *testing.T) {
+	for raw, want := range map[string]bool{"true": true, "false": false} {
+		env := validEnv()
+		env[EnvOwnerPassThrough] = raw
+		cfg, err := load(env)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", raw, err)
+		}
+		if cfg.OwnerPassThrough != want {
+			t.Errorf("%s: OwnerPassThrough = %t", raw, cfg.OwnerPassThrough)
+		}
+	}
+}
+
+func TestLoadRefusesTheOwnerPassThroughWithoutAnAPIKey(t *testing.T) {
+	env := validEnv()
+	delete(env, EnvStashAppAPIKey)
+	env[EnvOwnerPassThrough] = "true"
+
+	_, err := load(env)
+	if err == nil {
+		t.Fatal("Load accepted the owner pass-through without an api key")
+	}
+	for _, want := range []string{EnvOwnerPassThrough, EnvStashAppAPIKey, "the owner pass-through needs the api key"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not say %q", err, want)
+		}
+	}
+
+	env[EnvOwnerPassThrough] = "false"
+	if _, err := load(env); err != nil {
+		t.Errorf("Load refused the pass-through switched off without an api key: %v", err)
+	}
+}
+
+func TestLoadReadsTrustedProxies(t *testing.T) {
+	env := validEnv()
+	env[EnvTrustedProxies] = "172.18.0.0/16, 10.0.0.1,fd00::/8 ,::1"
+
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"172.18.0.0/16", "10.0.0.1/32", "fd00::/8", "::1/128"}
+	if len(cfg.TrustedProxies) != len(want) {
+		t.Fatalf("TrustedProxies = %v, want %v", cfg.TrustedProxies, want)
+	}
+	for i, p := range cfg.TrustedProxies {
+		if p.String() != want[i] {
+			t.Errorf("TrustedProxies[%d] = %s, want %s", i, p, want[i])
+		}
+	}
+}
+
 func TestLoadAcceptsStashAppWithoutAPIKey(t *testing.T) {
 	env := validEnv()
 	delete(env, EnvStashAppAPIKey)
@@ -277,6 +344,17 @@ func TestLoadRefusesUnusableValues(t *testing.T) {
 		{"max bandwidth too large", EnvMaxBandwidth, "100001", "must be a whole number"},
 		{"max bandwidth with a unit", EnvMaxBandwidth, "20M", "must be a whole number"},
 		{"max bandwidth fractional", EnvMaxBandwidth, "2.5", "must be a whole number"},
+		{"pass-through yes", EnvOwnerPassThrough, "yes", `must be "true" or "false"`},
+		{"pass-through 1", EnvOwnerPassThrough, "1", `must be "true" or "false"`},
+		{"pass-through in capitals", EnvOwnerPassThrough, "TRUE", `must be "true" or "false"`},
+		{"trusted proxy hostname", EnvTrustedProxies, "proxy", "must be a comma-separated list"},
+		{"trusted proxy empty item", EnvTrustedProxies, "10.0.0.1,", "must be a comma-separated list"},
+		{"trusted proxy bad length", EnvTrustedProxies, "10.0.0.0/33", "must be a comma-separated list"},
+		{"trusted proxy with a port", EnvTrustedProxies, "10.0.0.1:80", "must be a comma-separated list"},
+		{"trusted proxy with host bits", EnvTrustedProxies, "172.18.0.1/16", "write 172.18.0.0/16"},
+		{"trusted proxy zoned", EnvTrustedProxies, "fe80::1%eth0", "must be a comma-separated list"},
+		{"trusted proxy mapped", EnvTrustedProxies, "::ffff:10.0.0.1", "in their IPv4 form"},
+		{"trusted proxy mapped prefix", EnvTrustedProxies, "::ffff:0:0/96", "in their IPv4 form"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

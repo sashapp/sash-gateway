@@ -10,21 +10,25 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 // The environment variables the gateway is configured through.
 const (
-	EnvStashAppURL    = "SASH_GATEWAY_STASHAPP_URL"
-	EnvStashAppAPIKey = "SASH_GATEWAY_STASHAPP_API_KEY" //nolint:gosec // G101: a variable name, not a credential
-	EnvIssuerKeysURL  = "SASH_GATEWAY_ISSUER_KEYS_URL"
-	EnvIssuerKey      = "SASH_GATEWAY_ISSUER_KEY"
-	EnvRevocationsURL = "SASH_GATEWAY_REVOCATIONS_URL"
-	EnvPairingSecret  = "SASH_GATEWAY_PAIRING_SECRET"
-	EnvListenAddr     = "SASH_GATEWAY_LISTEN_ADDR"
-	EnvMaxStreams     = "SASH_GATEWAY_MAX_STREAMS"
-	EnvMaxBandwidth   = "SASH_GATEWAY_MAX_BANDWIDTH_MBIT"
+	EnvStashAppURL      = "SASH_GATEWAY_STASHAPP_URL"
+	EnvStashAppAPIKey   = "SASH_GATEWAY_STASHAPP_API_KEY" //nolint:gosec // G101: a variable name, not a credential
+	EnvIssuerKeysURL    = "SASH_GATEWAY_ISSUER_KEYS_URL"
+	EnvIssuerKey        = "SASH_GATEWAY_ISSUER_KEY"
+	EnvRevocationsURL   = "SASH_GATEWAY_REVOCATIONS_URL"
+	EnvPairingSecret    = "SASH_GATEWAY_PAIRING_SECRET"
+	EnvListenAddr       = "SASH_GATEWAY_LISTEN_ADDR"
+	EnvMaxStreams       = "SASH_GATEWAY_MAX_STREAMS"
+	EnvMaxBandwidth     = "SASH_GATEWAY_MAX_BANDWIDTH_MBIT"
+	EnvOwnerPassThrough = "SASH_GATEWAY_OWNER_PASSTHROUGH"
+	EnvTrustedProxies   = "SASH_GATEWAY_TRUSTED_PROXIES"
 )
 
 // DefaultListenAddr is where the gateway listens when EnvListenAddr is not set.
@@ -79,6 +83,14 @@ type Config struct {
 	// MaxBandwidth is the rate, in bytes per second, that the responses to every lease together
 	// are held to, or 0 for no limit.
 	MaxBandwidth int64
+
+	// OwnerPassThrough is whether a request carrying StashAppAPIKey is forwarded to StashApp
+	// unrestricted. It is off unless the sharer enables it, and Load refuses it without an api key.
+	OwnerPassThrough bool
+
+	// TrustedProxies are the reverse proxies in front of the gateway whose X-Forwarded-For is
+	// believed when telling the owner pass-through's clients apart.
+	TrustedProxies []netip.Prefix
 }
 
 // IssuerKeySource is where the lease verification keys come from: either the URL the Sash
@@ -133,6 +145,16 @@ func Load(getenv func(string) string) (Config, error) {
 		errs = append(errs, fmt.Errorf("%s %w", EnvMaxBandwidth, err))
 	}
 	cfg.MaxBandwidth = int64(mbit) * 1_000_000 / 8
+
+	if cfg.OwnerPassThrough, err = boolean(getenv(EnvOwnerPassThrough)); err != nil {
+		errs = append(errs, fmt.Errorf("%s %w", EnvOwnerPassThrough, err))
+	} else if cfg.OwnerPassThrough && getenv(EnvStashAppAPIKey) == "" {
+		errs = append(errs, fmt.Errorf("%s is enabled, but %s is not set; the owner pass-through needs the api key, "+
+			"because it is the pass-through's only credential", EnvOwnerPassThrough, EnvStashAppAPIKey))
+	}
+	if cfg.TrustedProxies, err = prefixes(getenv(EnvTrustedProxies)); err != nil {
+		errs = append(errs, fmt.Errorf("%s %w", EnvTrustedProxies, err))
+	}
 
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
@@ -210,6 +232,55 @@ func capValue(raw string, def, largest int) (int, error) {
 		return 0, fmt.Errorf("must be a whole number from 1 to %d, or %q", largest, Unlimited)
 	}
 	return n, nil
+}
+
+// boolean accepts "true" or "false", and falls back to false when unset.
+func boolean(raw string) (bool, error) {
+	switch raw {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, errors.New(`must be "true" or "false"`)
+}
+
+// prefixes accepts a comma-separated list of IP addresses and CIDR prefixes, such as
+// "172.18.0.0/16, 10.0.0.1", and falls back to none when unset. The gateway compares them with
+// client addresses it has unmapped, so an IPv4 address must be given in its IPv4 form. A prefix must not have bits set past
+// its length, so that "172.18.0.1/16" is not silently read as the whole network.
+func prefixes(raw string) ([]netip.Prefix, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var out []netip.Prefix
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		var p netip.Prefix
+		var err error
+		if strings.Contains(item, "/") {
+			p, err = netip.ParsePrefix(item)
+			if err == nil && p != p.Masked() {
+				return nil, fmt.Errorf("has a prefix with host bits set; write %s", p.Masked())
+			}
+		} else {
+			var addr netip.Addr
+			if addr, err = netip.ParseAddr(item); err == nil {
+				if addr.Zone() != "" {
+					err = errors.New("zoned")
+				}
+				p = netip.PrefixFrom(addr, addr.BitLen())
+			}
+		}
+		if err != nil {
+			return nil, errors.New("must be a comma-separated list of IP addresses and CIDR prefixes")
+		}
+		if p.Addr().Is4In6() {
+			return nil, errors.New("must give IPv4 addresses in their IPv4 form, not mapped into IPv6")
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 func issuerKeySource(rawURL, rawKey string) (IssuerKeySource, error) {

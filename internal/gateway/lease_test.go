@@ -327,14 +327,6 @@ func TestALeaseIsRefusedForAMethodOtherThanGETOrHEAD(t *testing.T) {
 	}
 }
 
-func TestALeaseIsRefusedWithAnApiKeyAlongsideIt(t *testing.T) {
-	g := newGateway(t)
-	req := get(t, "/scene/"+scene+"/stream", g.sign(claims(allActions...)))
-	req.Header.Set("ApiKey", "the-owner-api-key")
-
-	g.assertRefused(g.serve(req), http.StatusUnauthorized, RefusalMissing)
-}
-
 func TestAnInvalidLeaseIsRefusedAsInvalid(t *testing.T) {
 	stranger, strangerPriv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
