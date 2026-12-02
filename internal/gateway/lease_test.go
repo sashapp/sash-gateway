@@ -6,10 +6,13 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,28 +61,73 @@ type testGateway struct {
 	logs     *bytes.Buffer
 	upstream []*http.Request
 	now      time.Time
+
+	// body is what StashApp answers every request with.
+	body []byte
+
+	// hold, when set, keeps every request StashApp receives in flight until it is closed, after
+	// announcing the request on arrived.
+	hold    chan struct{}
+	arrived chan struct{}
+
+	mu sync.Mutex
 }
 
 func newGateway(t *testing.T) *testGateway {
+	t.Helper()
+	return newGatewayWith(t, func(*Config) {})
+}
+
+// newGatewayWith is newGateway with its configuration changed by configure first.
+func newGatewayWith(t *testing.T, configure func(*Config)) *testGateway {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &testGateway{t: t, priv: priv, pub: pub, logs: &bytes.Buffer{}, now: issued}
+	g := &testGateway{t: t, priv: priv, pub: pub, logs: &bytes.Buffer{}, now: issued, body: []byte("media")}
 	stashApp := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
 		g.upstream = append(g.upstream, r.Clone(r.Context()))
-		_, _ = w.Write([]byte("media"))
+		hold, arrived := g.hold, g.arrived
+		g.mu.Unlock()
+		if hold != nil {
+			arrived <- struct{}{}
+			<-hold
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(g.body)))
+		_, _ = w.Write(g.body)
 	})
-	g.handler = New(Config{
+	cfg := Config{
 		PairingSecret: pairingSecret,
 		Version:       "v1.2.3",
 		Verifier:      lease.NewVerifier(lease.Pinned(pub)),
 		StashApp:      stashApp,
-		Logger:        slog.New(slog.NewTextHandler(g.logs, nil)),
+		Logger:        slog.New(slog.NewTextHandler(&lockedWriter{w: g.logs, mu: &g.mu}, nil)),
 		Now:           func() time.Time { return g.now },
-	})
+	}
+	configure(&cfg)
+	g.handler = New(cfg)
 	return g
+}
+
+// lockedWriter serialises the writes of requests served at once.
+type lockedWriter struct {
+	w  io.Writer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// reached returns how many requests have reached StashApp.
+func (g *testGateway) reached() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return len(g.upstream)
 }
 
 func (g *testGateway) serve(req *http.Request) *httptest.ResponseRecorder {
@@ -113,6 +161,7 @@ func claims(actions ...lease.Action) map[string]any {
 		"stashdb_scene": "7c6f3f0e-3f4c-4f4e-9a59-0d1f6a1d1b9e",
 		"actions":       actions,
 		"exp":           issued.Add(lifetime).Unix(),
+		"limits":        map[string]any{"bytes": 1 << 30, "requests": 4},
 	}
 }
 
@@ -134,11 +183,22 @@ func (g *testGateway) assertRefused(rec *httptest.ResponseRecorder, status int, 
 	if got := rec.Header().Get(RefusalHeader); got != reason {
 		g.t.Errorf("%s = %q, want %q", RefusalHeader, got, reason)
 	}
-	if !strings.HasPrefix(rec.Header().Get("WWW-Authenticate"), "Bearer") {
-		g.t.Errorf("WWW-Authenticate = %q, want a Bearer challenge", rec.Header().Get("WWW-Authenticate"))
+	challenge := rec.Header().Get("WWW-Authenticate")
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		if !strings.HasPrefix(challenge, "Bearer") {
+			g.t.Errorf("WWW-Authenticate = %q, want a Bearer challenge", challenge)
+		}
+	default:
+		if challenge != "" {
+			g.t.Errorf("WWW-Authenticate = %q on a %d, want none", challenge, status)
+		}
 	}
-	if len(g.upstream) != 0 {
-		g.t.Errorf("%d requests reached StashApp", len(g.upstream))
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		g.t.Errorf("Cache-Control = %q", got)
+	}
+	if n := g.reached(); n != 0 {
+		g.t.Errorf("%d requests reached StashApp", n)
 	}
 }
 
@@ -317,6 +377,11 @@ func TestALeaseWithoutUsableScopeClaimsIsRefusedAsInvalid(t *testing.T) {
 		{"no expiry", func(c map[string]any) { delete(c, "exp") }},
 		{"an expiry as a string", func(c map[string]any) { c["exp"] = "1796230800" }},
 		{"a fractional expiry", func(c map[string]any) { c["exp"] = 1796230800.5 }},
+		{"no limits", func(c map[string]any) { delete(c, "limits") }},
+		{"no byte allowance", func(c map[string]any) { c["limits"] = map[string]any{"requests": 4} }},
+		{"no request allowance", func(c map[string]any) { c["limits"] = map[string]any{"bytes": 1 << 30} }},
+		{"a zero byte allowance", func(c map[string]any) { c["limits"] = map[string]any{"bytes": 0, "requests": 4} }},
+		{"too many requests", func(c map[string]any) { c["limits"] = map[string]any{"bytes": 1 << 30, "requests": 65} }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

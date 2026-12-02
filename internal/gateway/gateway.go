@@ -3,6 +3,7 @@
 package gateway
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/sashapp/sash-gateway/internal/identity"
 	"github.com/sashapp/sash-gateway/internal/lease"
+	"github.com/sashapp/sash-gateway/internal/limits"
 	"github.com/sashapp/sash-gateway/internal/proxy"
 )
 
@@ -33,6 +35,14 @@ const (
 	// RefusalExpired: the lease is genuine and permits the request, but its expiry has passed. A
 	// fresh lease for the same scene will be served.
 	RefusalExpired = "expired"
+
+	// RefusalOverLimit: the lease is genuine, current and permits the request, but it has
+	// transferred all the bytes it allows or has as many requests in flight as it permits.
+	RefusalOverLimit = "over-limit"
+
+	// RefusalCapacity: the lease would be served, but the gateway is at the cap its sharer set on
+	// simultaneous streams. It is served again once a stream ends.
+	RefusalCapacity = "capacity"
 )
 
 // leaseScheme is the authentication scheme a lease is presented with: "Authorization: Bearer
@@ -60,6 +70,13 @@ type Config struct {
 
 	// Now tells the time leases are checked against for expiry. When nil, it is time.Now.
 	Now func() time.Time
+
+	// MaxStreams is how many leases may stream at once, or 0 for any number.
+	MaxStreams int
+
+	// Bandwidth holds the responses to every lease together to the sharer's rate, or is nil to
+	// leave them unshaped.
+	Bandwidth *limits.Shaper
 }
 
 // New returns the gateway's handler.
@@ -69,7 +86,14 @@ type Config struct {
 // the request names, permit the media action it asks for and not have expired, and only then is
 // the request forwarded to StashApp, without the lease and with its query rebuilt from the
 // parameters that media route accepts. Expiry is checked after scope, so that a
-// lease a fresh one could not replace is never reported as merely expired. Every other request is refused with a RefusalHeader
+// lease a fresh one could not replace is never reported as merely expired.
+//
+// A request that passes is then admitted against the lease's own limits and the sharer's stream
+// cap, and its response is metered: it draws on the lease's byte allowance, is shaped to the
+// sharer's bandwidth, and is cut off, its connection aborted, at the byte where the allowance runs
+// out, so that the client sees a failed transfer rather than a short one.
+//
+// Every other request is refused with a RefusalHeader
 // and reaches nothing behind the gateway. A request carrying an ApiKey header is refused even with
 // a lease, so that the owner's credential is never ignored in favour of one.
 //
@@ -82,6 +106,7 @@ func New(cfg Config) http.Handler {
 	if now == nil {
 		now = time.Now
 	}
+	limiter := limits.NewLimiter(cfg.MaxStreams, now)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == identity.Path && r.URL.RawPath == "" {
 			identityHandler.ServeHTTP(w, r)
@@ -125,10 +150,37 @@ func New(cfg Config) http.Handler {
 			return
 		}
 
+		ticket, err := limiter.Acquire(limits.Lease{
+			Token:    token,
+			Bytes:    claims.Limits.Bytes,
+			Requests: claims.Limits.Requests,
+			Until:    claims.Expiry.Add(lease.ClockSkew),
+		}, media.action == lease.ActionStream)
+		switch {
+		case errors.Is(err, limits.ErrCapacity):
+			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
+			refuse(w, http.StatusServiceUnavailable, RefusalCapacity, "the gateway is serving as many streams as its sharer permits")
+			return
+		case err != nil:
+			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
+			refuse(w, http.StatusTooManyRequests, RefusalOverLimit, "the lease is at its limits")
+			return
+		}
+		defer ticket.Release()
+
 		r.Header.Del("Authorization")
 		r.URL.RawQuery = media.query
 		r.URL.ForceQuery = false
-		cfg.StashApp.ServeHTTP(w, r)
+		metered := &meteredWriter{ResponseWriter: w, ctx: r.Context(), ticket: ticket, bandwidth: cfg.Bandwidth}
+		defer func() {
+			if metered.cut {
+				cfg.Logger.Info("cut off a response", "path", r.URL.Path, "error", errAllowanceSpent)
+			}
+		}()
+		cfg.StashApp.ServeHTTP(metered, r)
+		if metered.cut {
+			panic(http.ErrAbortHandler)
+		}
 	})
 }
 

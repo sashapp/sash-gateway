@@ -50,7 +50,23 @@ type Claims struct {
 	// Expiry is the instant the issuer set for the lease to stop being served. CheckExpiry allows
 	// ClockSkew past it.
 	Expiry time.Time
+
+	// Limits are the resources the lease may use at the gateway.
+	Limits Limits
 }
+
+// Limits are the resources one lease may use at the gateway it is addressed to.
+type Limits struct {
+	// Bytes is how many response body bytes the lease may transfer, over all its requests.
+	Bytes int64
+
+	// Requests is how many of the lease's requests may be in flight at once.
+	Requests int
+}
+
+// MaxRequests is the most simultaneous requests a lease may permit. A lease permitting more is
+// refused, so that no lease can claim the whole gateway.
+const MaxRequests = 64
 
 // claimsJSON is the wire form of the claims Claims holds. Every other claim is left to whoever
 // checks it.
@@ -59,6 +75,13 @@ type claimsJSON struct {
 	Scene   *string         `json:"scene"`
 	Actions *[]Action       `json:"actions"`
 	Exp     json.RawMessage `json:"exp"`
+	Limits  *limitsJSON     `json:"limits"`
+}
+
+// limitsJSON is the wire form of Limits.
+type limitsJSON struct {
+	Bytes    json.RawMessage `json:"bytes"`
+	Requests json.RawMessage `json:"requests"`
 }
 
 // ParseClaims reads the scope and expiry claims of payload, the payload of a lease Verify accepted.
@@ -68,6 +91,10 @@ type claimsJSON struct {
 //
 // The expiry is the JWT "exp" claim, a NumericDate, in whole seconds since the Unix epoch: a
 // fraction, an exponent, a sign or a quoted number is refused.
+//
+// The limits are the "limits" claim, an object holding "bytes" and "requests", each a positive
+// integer written in plain decimal digits, the requests no more than MaxRequests. A lease without
+// them is invalid rather than unlimited, because the issuer never signs one.
 //
 // The scene id is required in its one canonical spelling because it is compared with the request
 // path character for character, and StashApp would read "042" or "+42" as scene 42.
@@ -88,7 +115,41 @@ func ParseClaims(payload []byte) (Claims, error) {
 	if !ok {
 		return Claims{}, invalid("it has no usable expiry")
 	}
-	return Claims{Peer: *raw.Peer, Scene: *raw.Scene, Actions: *raw.Actions, Expiry: expiry}, nil
+	limits, ok := parseLimits(raw.Limits)
+	if !ok {
+		return Claims{}, invalid("it has no usable limits")
+	}
+	return Claims{Peer: *raw.Peer, Scene: *raw.Scene, Actions: *raw.Actions, Expiry: expiry, Limits: limits}, nil
+}
+
+// parseLimits returns the limits of raw, whose byte allowance and simultaneous requests are both
+// positive, the requests no more than MaxRequests.
+func parseLimits(raw *limitsJSON) (Limits, bool) {
+	if raw == nil {
+		return Limits{}, false
+	}
+	bytes, ok := parsePositive(raw.Bytes)
+	if !ok {
+		return Limits{}, false
+	}
+	requests, ok := parsePositive(raw.Requests)
+	if !ok || requests > MaxRequests {
+		return Limits{}, false
+	}
+	return Limits{Bytes: bytes, Requests: int(requests)}, true
+}
+
+// parsePositive returns the value of raw, a JSON integer greater than zero written in plain
+// decimal digits that fits an int64.
+func parsePositive(raw json.RawMessage) (int64, bool) {
+	if !isDigits(raw) {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
 }
 
 // CheckExpiry returns nil while the lease is current at now, and an error wrapping ErrExpired once
@@ -127,16 +188,25 @@ const maxNumericDate = 253402300799
 // parseNumericDate returns the instant of raw, a JSON integer of seconds since the Unix epoch
 // written in plain decimal digits, no later than maxNumericDate.
 func parseNumericDate(raw json.RawMessage) (time.Time, bool) {
-	for _, b := range raw {
-		if b < '0' || b > '9' {
-			return time.Time{}, false
-		}
+	if !isDigits(raw) {
+		return time.Time{}, false
 	}
 	seconds, err := strconv.ParseInt(string(raw), 10, 64)
 	if err != nil || seconds > maxNumericDate {
 		return time.Time{}, false
 	}
 	return time.Unix(seconds, 0), true
+}
+
+// isDigits reports whether raw is made of decimal digits only. An empty raw is not rejected here;
+// strconv refuses it.
+func isDigits(raw json.RawMessage) bool {
+	for _, b := range raw {
+		if b < '0' || b > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // isSceneID reports whether s is a positive decimal integer without a sign or leading zeros.

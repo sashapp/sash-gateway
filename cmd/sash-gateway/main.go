@@ -16,6 +16,7 @@ import (
 	"github.com/sashapp/sash-gateway/internal/config"
 	"github.com/sashapp/sash-gateway/internal/gateway"
 	"github.com/sashapp/sash-gateway/internal/lease"
+	"github.com/sashapp/sash-gateway/internal/limits"
 	"github.com/sashapp/sash-gateway/internal/proxy"
 	"github.com/sashapp/sash-gateway/internal/version"
 )
@@ -62,6 +63,8 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 			Verifier:      lease.NewVerifier(issuerKeys(ctx, cfg.IssuerKeys, logger)),
 			StashApp:      proxy.New(cfg.StashAppURL, cfg.StashAppAPIKey, logger),
 			Logger:        logger,
+			MaxStreams:    cfg.MaxStreams,
+			Bandwidth:     bandwidth(cfg.MaxBandwidth),
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
@@ -70,7 +73,8 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 
 	failed := make(chan error, 1)
 	go func() {
-		logger.Info("serving", "version", version.Version, "address", cfg.ListenAddr)
+		logger.Info("serving", "version", version.Version, "address", cfg.ListenAddr,
+			"max_streams", cfg.MaxStreams, "max_bandwidth_bytes_per_second", cfg.MaxBandwidth)
 		failed <- server.ListenAndServe()
 	}()
 
@@ -90,6 +94,15 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// bandwidth returns the shaper holding lease-path responses to bytesPerSecond, or nil when the
+// sharer set no limit.
+func bandwidth(bytesPerSecond int64) *limits.Shaper {
+	if bytesPerSecond == 0 {
+		return nil
+	}
+	return limits.NewShaper(bytesPerSecond)
 }
 
 // issuerKeys returns the keys leases are verified against: the pinned key, or the published key

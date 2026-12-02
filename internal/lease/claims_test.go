@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-const scopeClaims = `{"jti":"lease-1","peer":"peer-1","scene":"42","stashdb_scene":"s","actions":["stream","sprite"],"exp":1767225600}`
+const scopeClaims = `{"jti":"lease-1","peer":"peer-1","scene":"42","stashdb_scene":"s","actions":["stream","sprite"],"exp":1767225600,"limits":{"bytes":2147483648,"requests":4}}`
+
+// limits are usable limits, for payloads testing other claims.
+const limits = `,"limits":{"bytes":1,"requests":1}`
 
 func TestParseClaimsReadsTheScope(t *testing.T) {
 	c, err := ParseClaims([]byte(scopeClaims))
@@ -20,27 +23,30 @@ func TestParseClaimsReadsTheScope(t *testing.T) {
 	if want := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC); !c.Expiry.Equal(want) {
 		t.Errorf("expiry = %s, want %s", c.Expiry, want)
 	}
+	if want := (Limits{Bytes: 2147483648, Requests: 4}); c.Limits != want {
+		t.Errorf("limits = %+v, want %+v", c.Limits, want)
+	}
 }
 
 func TestParseClaimsRefusesAnUnusableScope(t *testing.T) {
 	for _, payload := range []string{
-		`{"scene":"42","actions":[],"exp":1}`,
-		`{"peer":"","scene":"42","actions":[],"exp":1}`,
-		`{"peer":1,"scene":"42","actions":[],"exp":1}`,
-		`{"peer":"p","actions":[],"exp":1}`,
-		`{"peer":"p","scene":42,"actions":[],"exp":1}`,
-		`{"peer":"p","scene":"","actions":[],"exp":1}`,
-		`{"peer":"p","scene":"0","actions":[],"exp":1}`,
-		`{"peer":"p","scene":"042","actions":[],"exp":1}`,
-		`{"peer":"p","scene":"+42","actions":[],"exp":1}`,
-		`{"peer":"p","scene":"-42","actions":[],"exp":1}`,
-		`{"peer":"p","scene":"4 2","actions":[],"exp":1}`,
-		`{"peer":"p","scene":"42/stream","actions":[],"exp":1}`,
-		`{"peer":"p","scene":"12345678901234567890","actions":[],"exp":1}`,
-		`{"peer":"p","scene":"42","exp":1}`,
-		`{"peer":"p","scene":"42","actions":null,"exp":1}`,
-		`{"peer":"p","scene":"42","actions":"stream","exp":1}`,
-		`{"peer":"p","scene":"42","actions":[1],"exp":1}`,
+		`{"scene":"42","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"","scene":"42","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":1,"scene":"42","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":42,"actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"0","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"042","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"+42","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"-42","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"4 2","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"42/stream","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"12345678901234567890","actions":[],"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"42","exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"42","actions":null,"exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"42","actions":"stream","exp":1,"limits":{"bytes":1,"requests":1}}`,
+		`{"peer":"p","scene":"42","actions":[1],"exp":1,"limits":{"bytes":1,"requests":1}}`,
 		`[]`,
 	} {
 		if _, err := ParseClaims([]byte(payload)); !errors.Is(err, ErrInvalid) {
@@ -91,7 +97,7 @@ func TestParseClaimsRefusesAnUnusableExpiry(t *testing.T) {
 		`,"exp":253402300800`,
 		`,"exp":99999999999999999999`,
 	} {
-		payload := `{"peer":"p","scene":"42","actions":[]` + exp + `}`
+		payload := `{"peer":"p","scene":"42","actions":[]` + exp + limits + `}`
 		if _, err := ParseClaims([]byte(payload)); !errors.Is(err, ErrInvalid) {
 			t.Errorf("%s: error = %v, want ErrInvalid", payload, err)
 		}
@@ -103,7 +109,7 @@ func TestParseClaimsAcceptsTheEpochAndTheLastSecondOf9999(t *testing.T) {
 		"0":            time.Unix(0, 0),
 		"253402300799": time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC),
 	} {
-		c, err := ParseClaims([]byte(`{"peer":"p","scene":"42","actions":[],"exp":` + exp + `}`))
+		c, err := ParseClaims([]byte(`{"peer":"p","scene":"42","actions":[],"exp":` + exp + limits + `}`))
 		if err != nil {
 			t.Errorf("exp %s: %v", exp, err)
 		} else if !c.Expiry.Equal(want) {
@@ -143,5 +149,41 @@ func TestCheckExpiryNamesTheExpiryInUTC(t *testing.T) {
 	c := Claims{Expiry: time.Date(2026, 1, 1, 1, 0, 0, 0, time.FixedZone("CET", 3600))}
 	if err := c.CheckExpiry(c.Expiry.Add(time.Hour)); err == nil || !strings.Contains(err.Error(), "2026-01-01T00:00:00Z") {
 		t.Errorf("error = %v", err)
+	}
+}
+
+func TestParseClaimsRefusesUnusableLimits(t *testing.T) {
+	for _, lim := range []string{
+		``,
+		`,"limits":null`,
+		`,"limits":{}`,
+		`,"limits":[1,1]`,
+		`,"limits":{"bytes":1}`,
+		`,"limits":{"requests":1}`,
+		`,"limits":{"bytes":0,"requests":1}`,
+		`,"limits":{"bytes":1,"requests":0}`,
+		`,"limits":{"bytes":-1,"requests":1}`,
+		`,"limits":{"bytes":"1","requests":1}`,
+		`,"limits":{"bytes":1,"requests":"1"}`,
+		`,"limits":{"bytes":1.5,"requests":1}`,
+		`,"limits":{"bytes":1e9,"requests":1}`,
+		`,"limits":{"bytes":null,"requests":1}`,
+		`,"limits":{"bytes":9223372036854775808,"requests":1}`,
+		`,"limits":{"bytes":1,"requests":65}`,
+	} {
+		payload := `{"peer":"p","scene":"42","actions":[],"exp":1` + lim + `}`
+		if _, err := ParseClaims([]byte(payload)); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: error = %v, want ErrInvalid", payload, err)
+		}
+	}
+}
+
+func TestParseClaimsAcceptsTheLargestLimits(t *testing.T) {
+	c, err := ParseClaims([]byte(`{"peer":"p","scene":"42","actions":[],"exp":1,"limits":{"bytes":9223372036854775807,"requests":64}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Limits{Bytes: 9223372036854775807, Requests: MaxRequests}); c.Limits != want {
+		t.Errorf("limits = %+v, want %+v", c.Limits, want)
 	}
 }
