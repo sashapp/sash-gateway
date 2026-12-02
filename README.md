@@ -120,7 +120,7 @@ is never served on a lease.
 The payload names what the lease is for:
 
 ```json
-{"peer": "<peer id>", "scene": "42", "stashdb_scene": "<StashDB scene id>", "actions": ["stream", "sprite", "thumbnail-track"]}
+{"peer": "<peer id>", "scene": "42", "stashdb_scene": "<StashDB scene id>", "actions": ["stream", "sprite", "thumbnail-track"], "exp": 1796230800}
 ```
 
 - `peer` is the [peer id](#identity-endpoint) of the one gateway the lease is addressed to. Any other
@@ -129,6 +129,11 @@ The payload names what the lease is for:
   sign or leading zeros.
 - `actions` lists the media the lease permits on that scene. A name the gateway does not know
   permits nothing.
+- `exp` is when the lease expires, in whole seconds since the Unix epoch (a JWT NumericDate, with no
+  fraction or exponent). A lease without one is invalid. The gateway serves a lease until one minute
+  past `exp`, so that a gateway clock running slightly ahead does not refuse a lease just issued.
+  Expiry is checked on each request as it arrives, so a stream that started before the expiry is
+  not cut off.
 
 | Action | Request |
 | --- | --- |
@@ -155,9 +160,12 @@ response alone whether a fresh lease would help:
 | `missing` | 401 | The request carried no lease. |
 | `invalid` | 401 | The lease is malformed, signed by a key the issuer does not publish, or forged. |
 | `out-of-scope` | 403 | The lease is genuine but addressed to another gateway, for another scene or for another action, or the request is not one any lease permits. |
+| `expired` | 401 | The lease is genuine and permits the request, but has expired. A fresh lease for the same scene will be served. |
 
 401 and 403 responses also carry a `WWW-Authenticate: Bearer` challenge, with `error="invalid_token"`
-or `error="insufficient_scope"` where one applies.
+(for `invalid` and `expired`) or `error="insufficient_scope"` where one applies. Tell `expired` from
+`invalid` by `Sash-Refusal`, not by the challenge. A lease that is both expired and outside its scope
+is refused as `out-of-scope`, because a fresh lease would not help.
 
 ## Running it with Docker
 
