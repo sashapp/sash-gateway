@@ -143,12 +143,29 @@ The payload names what the lease is for:
 | `sprite` | `GET /scene/<scene>/vtt/sprite` |
 | `thumbnail-track` | `GET /scene/<scene>/vtt/thumbs` |
 | `chapter-track` | `GET /scene/<scene>/vtt/chapter` |
-| `captions` | `GET /scene/<scene>/caption` |
-| `cover` | `GET /scene/<scene>/screenshot` |
+| `captions` | `GET /scene/<scene>/caption?lang=<language>&type=<format>` |
+| `cover` | `GET /scene/<scene>/screenshot`, optionally `?t=<timestamp>` |
+
+No other path is served on a lease: not GraphQL or its playground, not StashApp's interface,
+configuration, plugin or download routes, not the transcoded and segmented streams
+(`stream.mp4`, `stream.webm`, `stream.mkv`, `stream.m3u8`, `stream.mpd` and their segments), not a
+scene's markers, funscript or heatmap, and not the hash-addressed `/scene/<hash>_thumbs.vtt` and
+`/scene/<hash>_sprite.jpg`, for which a client uses the id-based `vtt/thumbs` and `vtt/sprite`.
 
 The gateway also lets `HEAD` through wherever it permits `GET`, though StashApp itself may answer it
 with 405. The path is compared exactly as sent: it is not cleaned or
 unescaped, so `/scene/042/stream`, `/scene/%34%32/stream` or `/scene/42//stream` match nothing.
+
+A request may carry only the query parameters its route lists above, each at most once:
+
+- `caption` needs both `lang`, either `00` (StashApp's code for an unknown language) or the two- or
+  three-letter ISO 639 code StashApp recorded for the caption file, and `type`, `vtt` or `srt`.
+- `screenshot` accepts `t`, the digits StashApp appends to a cover's address as a cache-buster.
+- Every other route accepts no query at all.
+
+Any other parameter, a repeated one, an unusable value or a query that does not parse is refused as
+`out-of-scope`. StashApp is sent the query rebuilt from the parameters that were checked, not the
+query as the client wrote it.
 
 ### Refusals
 
