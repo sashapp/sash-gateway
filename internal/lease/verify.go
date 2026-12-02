@@ -42,10 +42,14 @@ func NewVerifier(keys Keys) *Verifier {
 // signature verifies under that key. It returns the payload, which is a JSON object, and does not
 // look at the claims in it: scope and expiry are the caller's to check.
 //
-// Every refusal wraps ErrInvalid. No error contains any part of the token.
+// Every refusal wraps ErrInvalid, except ErrKeysUnavailable when the key it names could not be
+// looked up. No error contains any part of the token.
 func (v *Verifier) Verify(ctx context.Context, token string) ([]byte, error) {
 	if len(token) > MaxTokenSize {
 		return nil, invalid("it is longer than %d bytes", MaxTokenSize)
+	}
+	if !isTokenText(token) {
+		return nil, invalid("it holds a character that is not base64url")
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
@@ -69,9 +73,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, ok := v.keys.Key(ctx, kid)
-	if !ok {
-		return nil, invalid("it names a key the issuer does not publish")
+	key, err := v.keys.Key(ctx, kid)
+	if err != nil {
+		return nil, err
 	}
 	if len(sig) != ed25519.SignatureSize || !ed25519.Verify(key, []byte(parts[0]+"."+parts[1]), sig) {
 		return nil, invalid("its signature does not verify")
@@ -81,6 +85,19 @@ func (v *Verifier) Verify(ctx context.Context, token string) ([]byte, error) {
 		return nil, invalid("its payload is not a JSON object")
 	}
 	return payload, nil
+}
+
+// isTokenText reports whether token is made of the base64url alphabet and dots alone. Go's base64
+// decoder skips line breaks even in strict mode, so without this one lease could be presented in
+// many spellings.
+func isTokenText(token string) bool {
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
 }
 
 // parseHeader returns the kid of a JOSE header that holds nothing but the accepted members.

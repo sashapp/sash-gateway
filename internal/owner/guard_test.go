@@ -167,21 +167,51 @@ func TestALockedOutClientIsNotForgotten(t *testing.T) {
 	}
 }
 
-func TestTheThrottleRemembersABoundedNumberOfClients(t *testing.T) {
-	g, _ := newGuard(t)
+// fill makes the throttle remember as many clients as it can, each with one failure.
+func fill(t *testing.T, g *Guard) {
+	t.Helper()
 	for i := range maxClients {
 		addr := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)})
 		check(t, g, netip.AddrPortFrom(addr, 1).String(), "wrong")
 	}
-	for range FreeFailures + 1 {
-		check(t, g, "203.0.113.7:1", "wrong")
+}
+
+func TestClientsBeyondTheBoundShareOneThrottle(t *testing.T) {
+	g, _ := newGuard(t)
+	fill(t, g)
+	for i := range FreeFailures + 1 {
+		check(t, g, "203.0.113."+strconv.Itoa(i)+":1", "wrong")
 	}
 
 	if n := len(g.clients); n != maxClients {
 		t.Errorf("%d clients remembered, want %d", n, maxClients)
 	}
-	if v, _ := check(t, g, "203.0.113.7:1", apiKey); v != Match {
-		t.Errorf("a client beyond the bound: verdict %d, want Match", v)
+	if v, _ := check(t, g, "198.51.100.200:1", apiKey); v != Throttled {
+		t.Errorf("a new client beyond the bound: verdict %d, want Throttled", v)
+	}
+	if v, _ := check(t, g, "10.0.0.1:1", apiKey); v != Match {
+		t.Errorf("a remembered client: verdict %d, want Match", v)
+	}
+}
+
+func TestTheRightKeyDoesNotClearTheSharedThrottle(t *testing.T) {
+	g, now := newGuard(t)
+	fill(t, g)
+	for range FreeFailures {
+		check(t, g, "203.0.113.7:1", "wrong")
+	}
+	if v, _ := check(t, g, "198.51.100.200:1", apiKey); v != Match {
+		t.Fatalf("verdict %d, want Match", v)
+	}
+	check(t, g, "203.0.113.8:1", "wrong")
+	if v, _ := check(t, g, "203.0.113.9:1", apiKey); v != Throttled {
+		t.Errorf("the right key cleared the shared record: verdict %d", v)
+	}
+
+	*now = now.Add(ForgetAfter + MaxLockout)
+	check(t, g, "10.0.0.1:1", apiKey)
+	if g.overflow != (client{}) {
+		t.Errorf("the shared record was not forgotten: %+v", g.overflow)
 	}
 }
 

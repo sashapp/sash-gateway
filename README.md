@@ -100,7 +100,8 @@ A lease is a JSON Web Token in compact form, signed by the Sash Server with EdDS
 
 with `typ` optional and no other member: a lease whose header holds `crit`, `jwk`, `jku` or anything
 else is refused. The `kid` is the RFC 7638 thumbprint of the signing key's JWK, so a pinned key needs
-no id of its own. A lease longer than 4096 bytes, or whose payload is not a JSON object, is refused.
+no id of its own. A lease longer than 4096 bytes, holding any character outside base64url and the two
+dots, or whose payload is not a JSON object, is refused.
 
 The keys come from `SASH_GATEWAY_ISSUER_KEYS_URL`, which answers a JSON Web Key Set:
 
@@ -142,8 +143,9 @@ The payload names what the lease is for:
 - `exp` is when the lease expires, in whole seconds since the Unix epoch (a JWT NumericDate, with no
   fraction or exponent). A lease without one is invalid. The gateway serves a lease until one minute
   past `exp`, so that a gateway clock running slightly ahead does not refuse a lease just issued.
-  Expiry is checked on each request as it arrives, so a stream that started before the expiry is
-  not cut off.
+  Expiry is checked on each request as it arrives, and a response still being sent when the lease
+  stops being served is cut off then, so a player asks for a fresh lease and resumes with a range
+  request.
 - `limits` states what the lease may use: `bytes` is how many bytes of media it may transfer over
   all its requests together, and `requests` how many of its requests may be in flight at once, at
   most 64. Both are whole numbers of at least 1, written as plain digits. A lease without them is
@@ -205,6 +207,9 @@ an unreachable Sash Server never stops playback. A lease whose signature does no
 whatever the feed says. The first failure is logged, and so is the recovery, but not every failed
 fetch in between.
 
+A revocation also ends a response under that lease that is still being sent: it is cut off at the next
+32 KiB step.
+
 ### Caps
 
 The gateway bounds what you give away, on leases only. Your own use of StashApp, directly or
@@ -231,6 +236,16 @@ through the owner pass-through, is never capped.
 A lease's own limits are checked before the stream cap, so a lease at its limits is told so rather
 than to wait for capacity.
 
+A viewer that stops reading a response does not keep its stream: once one write of the response has
+waited a minute on it, the gateway closes the connection and frees the slot. A lease's allowance is
+kept under its `jti`, so every spelling of the same lease draws on one allowance.
+
+### Timeouts
+
+A client has 15 seconds to send the rest of its request, body included, once its headers have
+arrived. Only when its lease or api key has been accepted is the bound lifted, so that nobody can hold
+a connection open by sending half a request. A media request may not have a body at all.
+
 ### Refusals
 
 A refused request is answered with a `Sash-Refusal` header stating why, so a client can tell from the
@@ -245,8 +260,10 @@ response alone whether a fresh lease would help:
 | `expired` | 401 | The lease is genuine and permits the request, but has expired. A fresh lease for the same scene will be served. |
 | `over-limit` | 429 | The lease is genuine, current and permits the request, but has transferred all the bytes it allows or has as many requests in flight as it permits. |
 | `capacity` | 503 | The lease would be served, but as many viewers are streaming as you permit. It is served again once a stream ends. |
+| `keys-unavailable` | 503 | The lease names a key the gateway does not hold, and the gateway could not fetch the Sash Server's keys to learn whether it is one of them. Ask again after `Retry-After` seconds. |
 
-`over-limit` and `capacity` carry no challenge, because the lease itself is fine. 401 and 403
+`over-limit`, `capacity` and `keys-unavailable` carry no challenge, because the lease may well be
+fine. 401 and 403
 responses carry a `WWW-Authenticate: Bearer` challenge, with `error="invalid_token"`
 (for `invalid`, `revoked` and `expired`) or `error="insufficient_scope"` where one applies. Tell `expired` from
 `invalid` by `Sash-Refusal`, not by the challenge. A lease that is both expired and outside its scope
@@ -271,7 +288,9 @@ and leave its api key as it is: the app already sends the key in an `ApiKey` hea
 - **Repeated wrong keys are throttled per client.** Five go unpunished; each one after that locks the
   client out for twice as long as the last, from one second up to 15 minutes, during which its key
   is not even looked at. The right key clears the count, and so does an hour without a wrong one. An
-  IPv6 client is counted by its /64.
+  IPv6 client is counted by its /64. The gateway remembers up to 65,536 clients at once; beyond
+  that, new clients are counted together, so that an attacker spread over many addresses is still
+  throttled.
 - **Behind a reverse proxy, set `SASH_GATEWAY_TRUSTED_PROXIES`.** Otherwise every request seems to
   come from the proxy, and an attacker's wrong keys would lock you out along with them. With it set,
   the client is the rightmost `X-Forwarded-For` address that is not one of your proxies, so make sure
@@ -299,8 +318,8 @@ the bare container.
 
 Images are published to `ghcr.io/sashapp/sash-gateway` for `linux/amd64` and `linux/arm64`, tagged with
 the release version (`0.1.0`), its minor line (`0.1`) and `latest`. They are built only by this
-repository's [release workflow](.github/workflows/release.yml), only from a `v*.*.*` tag, and nothing
-else publishes there.
+repository's [release workflow](.github/workflows/release.yml), only from a `v*.*.*` tag on `main`,
+and nothing else publishes there.
 
 The gateway has to reach StashApp, so run it on StashApp's Docker network (here `stash`, with StashApp
 answering as `stash` on port 9999):
@@ -317,7 +336,10 @@ docker run -d --name sash-gateway --restart unless-stopped \
 ```
 
 `docker logs sash-gateway` shows `serving` with the version once it is up, or the list of configuration
-problems it refused to start over. To check that it answers:
+problems it refused to start over. It then checks that it can use StashApp, at once and every five
+minutes after, and logs `StashApp answered the gateway` with StashApp's version, or an error saying
+what is wrong: StashApp cannot be reached, it needs an api key, or it refused the one configured.
+It also warns, at most once a minute, whenever StashApp turns a viewer away because of the api key. To check that it answers:
 
 ```sh
 curl "http://localhost:8080/.well-known/sash-gateway?challenge=$(openssl rand -base64 18 | tr '+/' '-_')"
@@ -328,7 +350,17 @@ certificates.
 
 ### Checking what you run
 
-Every image is labelled with the tag and the commit it was built from:
+Every image carries a build provenance attestation, signed through GitHub's OIDC identity for this
+repository's release workflow, that records the commit and workflow it was built from. With the
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify oci://ghcr.io/sashapp/sash-gateway:0.1 --repo sashapp/sash-gateway
+```
+
+succeeds only for an image this repository's workflow built, and prints the commit. The image is
+also labelled with the tag and the commit, which is quicker to read but proves nothing on its own,
+since anyone can label an image:
 
 ```sh
 docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' \

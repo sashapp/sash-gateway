@@ -48,6 +48,7 @@ type Published struct {
 	mu          sync.RWMutex
 	keys        KeySet
 	lastAttempt time.Time
+	lastFailed  bool
 }
 
 // NewPublished returns the key set published at u, fetched with client, or with
@@ -81,26 +82,37 @@ func (p *Published) Run(ctx context.Context) {
 
 // Key returns the published key with the id kid. When the set does not hold it, the set is
 // fetched again first, unless the last fetch was less than MinRefetchInterval ago.
-func (p *Published) Key(ctx context.Context, kid string) (ed25519.PublicKey, bool) {
+//
+// A key the set still does not hold is refused as unknown, with an error wrapping ErrInvalid, when
+// the last fetch succeeded, and with ErrKeysUnavailable when it failed or none has been made, since
+// the issuer may then publish a key the gateway has not seen.
+func (p *Published) Key(ctx context.Context, kid string) (ed25519.PublicKey, error) {
 	if key, ok := p.lookup(kid); ok {
-		return key, true
+		return key, nil
 	}
 
 	p.fetchMu.Lock()
 	defer p.fetchMu.Unlock()
 	if key, ok := p.lookup(kid); ok {
-		return key, true
+		return key, nil
 	}
 	p.mu.RLock()
 	recent := !p.lastAttempt.IsZero() && p.now().Sub(p.lastAttempt) < MinRefetchInterval
 	p.mu.RUnlock()
-	if recent {
-		return nil, false
+	if !recent {
+		_ = p.refreshLocked(ctx)
+		if key, ok := p.lookup(kid); ok {
+			return key, nil
+		}
 	}
-	if err := p.refreshLocked(ctx); err != nil {
-		return nil, false
+
+	p.mu.RLock()
+	unavailable := p.lastAttempt.IsZero() || p.lastFailed
+	p.mu.RUnlock()
+	if unavailable {
+		return nil, ErrKeysUnavailable
 	}
-	return p.lookup(kid)
+	return nil, errUnknownKey
 }
 
 // refresh fetches the key set and, when that succeeds, replaces the one held.
@@ -124,6 +136,7 @@ func (p *Published) refreshLocked(ctx context.Context) error {
 
 	p.mu.Lock()
 	p.lastAttempt = p.now()
+	p.lastFailed = err != nil
 	if err == nil {
 		p.keys = keys
 	}

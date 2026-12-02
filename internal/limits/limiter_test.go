@@ -1,7 +1,6 @@
 package limits
 
 import (
-	"crypto/sha256"
 	"errors"
 	"sync"
 	"testing"
@@ -11,12 +10,17 @@ import (
 var start = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
 
 func testLease(token string) Lease {
-	return Lease{Token: token, Bytes: 100, Requests: 2, Until: start.Add(time.Hour)}
+	return Lease{ID: token, Bytes: 100, Requests: 2, Until: start.Add(time.Hour)}
 }
 
 func mustAcquire(t *testing.T, lim *Limiter, l Lease, stream bool) *Ticket {
 	t.Helper()
-	ticket, err := lim.Acquire(l, stream)
+	return mustAcquireAt(t, lim, l, stream, start)
+}
+
+func mustAcquireAt(t *testing.T, lim *Limiter, l Lease, stream bool, now time.Time) *Ticket {
+	t.Helper()
+	ticket, err := lim.Acquire(l, stream, now)
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -24,7 +28,7 @@ func mustAcquire(t *testing.T, lim *Limiter, l Lease, stream bool) *Ticket {
 }
 
 func TestTakeDrawsOnTheLeasesAllowanceAcrossItsRequests(t *testing.T) {
-	lim := NewLimiter(0, nil)
+	lim := NewLimiter(0)
 	l := testLease("a")
 	first, second := mustAcquire(t, lim, l, false), mustAcquire(t, lim, l, false)
 
@@ -40,18 +44,18 @@ func TestTakeDrawsOnTheLeasesAllowanceAcrossItsRequests(t *testing.T) {
 	first.Release()
 	second.Release()
 
-	if _, err := lim.Acquire(l, false); !errors.Is(err, ErrOverLimit) {
+	if _, err := lim.Acquire(l, false, start); !errors.Is(err, ErrOverLimit) {
 		t.Errorf("Acquire on a spent lease: %v, want ErrOverLimit", err)
 	}
 }
 
 func TestAcquireRefusesBeyondTheLeasesSimultaneousRequests(t *testing.T) {
-	lim := NewLimiter(0, nil)
+	lim := NewLimiter(0)
 	l := testLease("a")
 	first := mustAcquire(t, lim, l, false)
 	mustAcquire(t, lim, l, true)
 
-	_, err := lim.Acquire(l, false)
+	_, err := lim.Acquire(l, false, start)
 	if !errors.Is(err, ErrOverLimit) || errors.Is(err, ErrCapacity) {
 		t.Fatalf("Acquire = %v, want only ErrOverLimit", err)
 	}
@@ -60,7 +64,7 @@ func TestAcquireRefusesBeyondTheLeasesSimultaneousRequests(t *testing.T) {
 }
 
 func TestReleasingTwiceGivesBackOnePlace(t *testing.T) {
-	lim := NewLimiter(1, nil)
+	lim := NewLimiter(1)
 	l := testLease("a")
 	ticket := mustAcquire(t, lim, l, true)
 	ticket.Release()
@@ -68,7 +72,7 @@ func TestReleasingTwiceGivesBackOnePlace(t *testing.T) {
 
 	mustAcquire(t, lim, l, true)
 	mustAcquire(t, lim, l, true)
-	if _, err := lim.Acquire(l, false); !errors.Is(err, ErrOverLimit) {
+	if _, err := lim.Acquire(l, false, start); !errors.Is(err, ErrOverLimit) {
 		t.Errorf("a double release gave back two places: %v", err)
 	}
 	if got := lim.Streaming(); got != 1 {
@@ -77,20 +81,20 @@ func TestReleasingTwiceGivesBackOnePlace(t *testing.T) {
 }
 
 func TestALeaseHoldsOneStreamWhileAnyOfItsStreamRequestsIsInFlight(t *testing.T) {
-	lim := NewLimiter(1, nil)
+	lim := NewLimiter(1)
 	a, b := testLease("a"), testLease("b")
 	first, second := mustAcquire(t, lim, a, true), mustAcquire(t, lim, a, true)
 
 	if got := lim.Streaming(); got != 1 {
 		t.Fatalf("Streaming = %d, want 1", got)
 	}
-	if _, err := lim.Acquire(b, true); !errors.Is(err, ErrCapacity) {
+	if _, err := lim.Acquire(b, true, start); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("Acquire = %v, want ErrCapacity", err)
 	}
 	mustAcquire(t, lim, b, false).Release()
 
 	first.Release()
-	if _, err := lim.Acquire(b, true); !errors.Is(err, ErrCapacity) {
+	if _, err := lim.Acquire(b, true, start); !errors.Is(err, ErrCapacity) {
 		t.Fatalf("the slot was freed while a stream request was still in flight: %v", err)
 	}
 	second.Release()
@@ -98,7 +102,7 @@ func TestALeaseHoldsOneStreamWhileAnyOfItsStreamRequestsIsInFlight(t *testing.T)
 }
 
 func TestNoStreamCapAdmitsEveryStream(t *testing.T) {
-	lim := NewLimiter(0, nil)
+	lim := NewLimiter(0)
 	for _, token := range []string{"a", "b", "c", "d"} {
 		mustAcquire(t, lim, testLease(token), true)
 	}
@@ -111,14 +115,14 @@ func TestNoStreamCapAdmitsEveryStream(t *testing.T) {
 // once: together they take exactly the allowance, and a request arriving once it is spent is
 // refused.
 func TestAcquireIsSafeUnderConcurrentRequests(t *testing.T) {
-	lim := NewLimiter(0, nil)
-	l := Lease{Token: "a", Bytes: 10_000, Requests: 64, Until: start.Add(time.Hour)}
+	lim := NewLimiter(0)
+	l := Lease{ID: "a", Bytes: 10_000, Requests: 64, Until: start.Add(time.Hour)}
 	var mu sync.Mutex
 	taken := 0
 	var wg sync.WaitGroup
 	for range 64 {
 		wg.Go(func() {
-			ticket, err := lim.Acquire(l, true)
+			ticket, err := lim.Acquire(l, true, start)
 			if errors.Is(err, ErrOverLimit) {
 				return
 			}
@@ -149,14 +153,15 @@ func TestAcquireIsSafeUnderConcurrentRequests(t *testing.T) {
 }
 
 func TestALeaseIsForgottenOnlyOnceItIsPastServingAndIdle(t *testing.T) {
-	now := start
-	lim := NewLimiter(0, func() time.Time { return now })
+	lim := NewLimiter(0)
 	idle, busy := testLease("idle"), testLease("busy")
 	mustAcquire(t, lim, idle, false).Release()
 	mustAcquire(t, lim, busy, false)
 
-	now = idle.Until.Add(sweepInterval)
-	mustAcquire(t, lim, testLease("trigger"), false).Release()
+	now := idle.Until.Add(sweepInterval)
+	trigger := testLease("trigger")
+	trigger.Until = now.Add(time.Hour)
+	mustAcquireAt(t, lim, trigger, false, now).Release()
 
 	if _, ok := lim.leases[keyOf(idle)]; ok {
 		t.Error("an idle lease past serving was kept")
@@ -167,19 +172,56 @@ func TestALeaseIsForgottenOnlyOnceItIsPastServingAndIdle(t *testing.T) {
 }
 
 func TestSweepingWaitsForItsInterval(t *testing.T) {
-	now := start
-	lim := NewLimiter(0, func() time.Time { return now })
-	short := Lease{Token: "short", Bytes: 1, Requests: 1, Until: start.Add(time.Second)}
+	lim := NewLimiter(0)
+	short := Lease{ID: "short", Bytes: 1, Requests: 1, Until: start.Add(time.Second)}
 	mustAcquire(t, lim, testLease("first"), false).Release()
 	mustAcquire(t, lim, short, false).Release()
 
-	now = start.Add(sweepInterval - time.Second)
-	mustAcquire(t, lim, testLease("trigger"), false).Release()
+	now := start.Add(sweepInterval - time.Second)
+	mustAcquireAt(t, lim, testLease("trigger"), false, now).Release()
 	if _, ok := lim.leases[keyOf(short)]; !ok {
 		t.Error("swept before the interval passed")
 	}
 }
 
-func keyOf(l Lease) [sha256.Size]byte {
-	return sha256.Sum256([]byte(l.Token))
+func keyOf(l Lease) string {
+	return l.ID
+}
+
+// TestASpentLeaseIsNeverForgottenWhileItIsServed acquires at the last instant a lease is served,
+// with a sweep due: the lease must keep its spent allowance, not be forgotten and start afresh.
+func TestASpentLeaseIsNeverForgottenWhileItIsServed(t *testing.T) {
+	lim := NewLimiter(0)
+	spent := Lease{ID: "spent", Bytes: 5, Requests: 2, Until: start.Add(time.Second)}
+	ticket := mustAcquire(t, lim, spent, false)
+	ticket.Take(5)
+	ticket.Release()
+
+	last := spent.Until.Add(-time.Nanosecond)
+	lim.swept = time.Time{}
+	if _, err := lim.Acquire(spent, false, last); !errors.Is(err, ErrOverLimit) {
+		t.Errorf("at the last instant it is served, error = %v, want ErrOverLimit", err)
+	}
+}
+
+func TestALeasePastServingIsRefused(t *testing.T) {
+	lim := NewLimiter(0)
+	l := testLease("late")
+	if _, err := lim.Acquire(l, false, l.Until); !errors.Is(err, ErrOverLimit) {
+		t.Errorf("error = %v, want ErrOverLimit", err)
+	}
+	if _, ok := lim.leases[l.ID]; ok {
+		t.Error("a lease past serving was given an account")
+	}
+}
+
+func TestALeaseIsCountedByItsIDAlone(t *testing.T) {
+	lim := NewLimiter(0)
+	a := Lease{ID: "same", Bytes: 5, Requests: 1, Until: start.Add(time.Hour)}
+	ticket := mustAcquire(t, lim, a, false)
+	ticket.Take(5)
+	ticket.Release()
+	if _, err := lim.Acquire(a, false, start); !errors.Is(err, ErrOverLimit) {
+		t.Errorf("error = %v, want ErrOverLimit", err)
+	}
 }

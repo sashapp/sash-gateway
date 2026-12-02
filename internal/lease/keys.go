@@ -16,18 +16,31 @@ import (
 
 // Keys answers which issuer key a lease names. A key it does not know is never trusted.
 type Keys interface {
-	// Key returns the issuer's public key with the key id kid, and whether there is one.
-	Key(ctx context.Context, kid string) (ed25519.PublicKey, bool)
+	// Key returns the issuer's public key with the key id kid. When there is none it returns an
+	// error wrapping ErrInvalid, or ErrKeysUnavailable when the issuer's keys could not be fetched
+	// and the key may yet turn out to be one of them.
+	Key(ctx context.Context, kid string) (ed25519.PublicKey, error)
 }
+
+// ErrKeysUnavailable is the cause of a refusal by Verify when the lease names a key the gateway
+// does not hold, and the gateway could not fetch the issuer's keys to find out whether it is one
+// of them: before the first fetch succeeded, or while fetches are failing. The same lease may be
+// accepted once a fetch succeeds.
+var ErrKeysUnavailable = errors.New("the issuer's keys could not be fetched")
 
 // KeySet is a set of issuer public keys, by key id.
 type KeySet map[string]ed25519.PublicKey
 
-// Key returns the key with the id kid, and whether the set holds one.
-func (s KeySet) Key(_ context.Context, kid string) (ed25519.PublicKey, bool) {
-	key, ok := s[kid]
-	return key, ok
+// Key returns the key with the id kid, or an error wrapping ErrInvalid when the set holds none.
+func (s KeySet) Key(_ context.Context, kid string) (ed25519.PublicKey, error) {
+	if key, ok := s[kid]; ok {
+		return key, nil
+	}
+	return nil, errUnknownKey
 }
+
+// errUnknownKey is the refusal of a lease naming a key the issuer does not publish.
+var errUnknownKey = invalid("it names a key the issuer does not publish")
 
 // Pinned returns the key set made of key alone, under its thumbprint as key id, so that a pinned
 // key matches exactly the leases the issuer signs with it.

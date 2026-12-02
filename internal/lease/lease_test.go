@@ -190,3 +190,18 @@ func TestVerifyRefusesMalformedLeases(t *testing.T) {
 		})
 	}
 }
+
+// TestVerifyRefusesALeaseSpelledWithOtherCharacters inserts what Go's base64 decoder would skip,
+// and other characters outside base64url, into a valid lease.
+func TestVerifyRefusesALeaseSpelledWithOtherCharacters(t *testing.T) {
+	pub, priv := newKey(t)
+	token := sign(pub, priv, claims)
+	v := NewVerifier(Pinned(pub))
+	last := strings.LastIndexByte(token, '.')
+	for _, insert := range []string{"\n", "\r", "\r\n", " ", "=", "+", "/", "\t", "\x00", "é"} {
+		variant := token[:last+3] + insert + token[last+3:]
+		if _, err := v.Verify(t.Context(), variant); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%q inserted: error %v, want ErrInvalid", insert, err)
+		}
+	}
+}

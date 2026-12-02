@@ -3,6 +3,7 @@ package lease
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -251,5 +252,51 @@ func TestPublishedRunFetchesAtOnceAndStopsWithItsContext(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return once its context was done")
+	}
+}
+
+func verifyError(t *testing.T, v *Verifier, token string) error {
+	t.Helper()
+	_, err := v.Verify(t.Context(), token)
+	return err
+}
+
+// TestAnUnknownKeyIsUnavailableOnlyWhileFetchesFail checks that a lease naming a key the gateway
+// does not hold is refused as invalid when the issuer's current set says it is not one of its
+// keys, and as unavailable when the set could not be fetched to find out.
+func TestAnUnknownKeyIsUnavailableOnlyWhileFetchesFail(t *testing.T) {
+	pub, priv := newKey(t)
+	other, otherPriv := newKey(t)
+	iss := newIssuer(t, pub)
+	iss.serve(http.StatusServiceUnavailable, "")
+	keys, now := iss.keys("/keys")
+	v := NewVerifier(keys)
+	stranger := sign(other, otherPriv, claims)
+
+	if err := verifyError(t, v, sign(pub, priv, claims)); !errors.Is(err, ErrKeysUnavailable) || errors.Is(err, ErrInvalid) {
+		t.Errorf("before any fetch succeeded: error %v, want ErrKeysUnavailable alone", err)
+	}
+
+	*now = now.Add(MinRefetchInterval)
+	iss.publish(pub)
+	if err := verifyError(t, v, stranger); !errors.Is(err, ErrInvalid) {
+		t.Errorf("after a fetch succeeded: error %v, want ErrInvalid", err)
+	}
+
+	*now = now.Add(MinRefetchInterval)
+	iss.serve(http.StatusServiceUnavailable, "")
+	if err := verifyError(t, v, stranger); !errors.Is(err, ErrKeysUnavailable) {
+		t.Errorf("once a fetch failed: error %v, want ErrKeysUnavailable", err)
+	}
+	if err := verifyError(t, v, sign(pub, priv, claims)); err != nil {
+		t.Errorf("a held key while fetches fail: %v", err)
+	}
+}
+
+func TestAnUnknownPinnedKeyIsInvalid(t *testing.T) {
+	pub, _ := newKey(t)
+	other, otherPriv := newKey(t)
+	if err := verifyError(t, NewVerifier(Pinned(pub)), sign(other, otherPriv, claims)); !errors.Is(err, ErrInvalid) || errors.Is(err, ErrKeysUnavailable) {
+		t.Errorf("error %v, want ErrInvalid", err)
 	}
 }

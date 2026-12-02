@@ -24,8 +24,9 @@ const (
 	ForgetAfter  = time.Hour
 )
 
-// maxClients bounds how many clients the throttle remembers. Beyond it, a client the throttle
-// has not seen before is not throttled until older clients are forgotten.
+// maxClients bounds how many clients the throttle remembers. Beyond it, every client the throttle
+// has not seen before shares one record, so that an attacker spread over many addresses is still
+// throttled, at worst together with other new clients, until older clients are forgotten.
 const maxClients = 1 << 16
 
 // sweepInterval is the least time between two sweeps of forgotten clients.
@@ -54,6 +55,7 @@ type Guard struct {
 
 	mu        sync.Mutex
 	clients   map[netip.Addr]*client
+	overflow  client
 	lastSweep time.Time
 }
 
@@ -95,6 +97,9 @@ func (g *Guard) Check(r *http.Request, header string) (Verdict, time.Duration) {
 	g.sweep(now)
 
 	c := g.clients[addr]
+	if c == nil && len(g.clients) >= maxClients {
+		c = &g.overflow
+	}
 	if c != nil && now.Before(c.lockedUntil) {
 		return Throttled, c.lockedUntil.Sub(now)
 	}
@@ -102,14 +107,13 @@ func (g *Guard) Check(r *http.Request, header string) (Verdict, time.Duration) {
 	values := r.Header.Values(header)
 	presented := sha256.Sum256([]byte(values[0]))
 	if len(values) == 1 && subtle.ConstantTimeCompare(presented[:], g.digest[:]) == 1 {
-		delete(g.clients, addr)
+		if c != &g.overflow {
+			delete(g.clients, addr)
+		}
 		return Match, 0
 	}
 
 	if c == nil {
-		if len(g.clients) >= maxClients {
-			return Mismatch, 0
-		}
 		c = &client{}
 		g.clients[addr] = c
 	}
@@ -138,10 +142,18 @@ func (g *Guard) sweep(now time.Time) {
 	}
 	g.lastSweep = now
 	for addr, c := range g.clients {
-		if !now.Before(c.lockedUntil) && now.Sub(c.lastFailure) >= ForgetAfter {
+		if forgettable(c, now) {
 			delete(g.clients, addr)
 		}
 	}
+	if forgettable(&g.overflow, now) {
+		g.overflow = client{}
+	}
+}
+
+// forgettable reports whether c is not locked out and has not failed for ForgetAfter.
+func forgettable(c *client, now time.Time) bool {
+	return !now.Before(c.lockedUntil) && now.Sub(c.lastFailure) >= ForgetAfter
 }
 
 // ClientAddr returns the address the throttle knows r's client by.

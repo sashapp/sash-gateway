@@ -178,6 +178,11 @@ still says `Started`, but `docker compose ps` shows the gateway `Restarting`. So
 after every `docker compose up -d`**, fix `gateway.env` and run `docker compose up -d` again. It
 never prints your api key or pairing secret.
 
+Right after `serving`, the gateway checks that it can use StashApp, and keeps checking every five
+minutes: it logs `StashApp answered the gateway`, or an error that says what is wrong. While StashApp
+is new and has no username and password yet, that is the line to expect; once it has, the gateway
+needs its api key ([step 3](#3-give-the-gateway-stashapps-api-key)).
+
 Caddy fetches the certificate within a minute or so of starting. `docker compose logs caddy` shows
 `certificate obtained successfully` once it has.
 
@@ -320,7 +325,8 @@ docker inspect --format '{{index .Config.Labels "org.opencontainers.image.versio
   $(docker compose ps -q sash-gateway)
 ```
 
-The [README](README.md#checking-what-you-run) shows how to find that commit's source.
+The [README](README.md#checking-what-you-run) shows how to verify that the image was built by the
+gateway's own release workflow, and how to find that commit's source.
 
 ## Taking it down
 
@@ -330,9 +336,11 @@ at however you reach StashApp otherwise.
 
 ## Troubleshooting
 
-- **Viewers cannot play from you after you changed StashApp's login:** StashApp is answering them
-  with a redirect to `/login`, because the gateway's api key is missing or no longer StashApp's. The
-  gateway does not log this; check the key as in [step 3](#3-give-the-gateway-stashapps-api-key).
+- **The gateway logs that StashApp refused the api key, or needs one:** the gateway's api key is
+  missing or no longer StashApp's, so StashApp turns viewers away. Check the key as in
+  [step 3](#3-give-the-gateway-stashapps-api-key).
+- **The gateway logs that StashApp cannot be reached:** StashApp is not running, or not on the network
+  the gateway shares with it under the name in `SASH_GATEWAY_STASHAPP_URL`.
 - **The gateway keeps restarting:** its log lists what is wrong with `gateway.env`.
 - **Caddy cannot get a certificate:** the domain does not point at this machine yet, or ports 80 and
   443 are not reachable from the internet.

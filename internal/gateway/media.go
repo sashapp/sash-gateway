@@ -61,14 +61,19 @@ type mediaRequest struct {
 var (
 	errNotMedia          = errors.New("the request is not one a lease can permit")
 	errQueryNotPermitted = errors.New("the query is not one a lease can permit")
+	errMediaBody         = errors.New("a media request has no body")
 )
 
 // parseMediaRequest returns the media request r makes, when it is a GET or HEAD of one of the
 // media routes with a query that route accepts. The path is taken exactly as received, so a request
-// whose path had to be unescaped is never recognised.
+// whose path had to be unescaped is never recognised. A request with a body is refused, so that
+// nothing a lease holder sends is ever passed on to StashApp but the request line and headers.
 func parseMediaRequest(r *http.Request) (mediaRequest, error) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead || r.URL.RawPath != "" {
 		return mediaRequest{}, errNotMedia
+	}
+	if r.ContentLength != 0 || len(r.TransferEncoding) > 0 {
+		return mediaRequest{}, errMediaBody
 	}
 	rest, found := strings.CutPrefix(r.URL.Path, scenePrefix)
 	if !found {

@@ -21,6 +21,7 @@ import (
 	"github.com/sashapp/sash-gateway/internal/owner"
 	"github.com/sashapp/sash-gateway/internal/proxy"
 	"github.com/sashapp/sash-gateway/internal/revocation"
+	"github.com/sashapp/sash-gateway/internal/stashcheck"
 	"github.com/sashapp/sash-gateway/internal/version"
 )
 
@@ -75,6 +76,8 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 		IdleTimeout:       2 * time.Minute,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 	}
+
+	go stashcheck.New(cfg.StashAppURL, cfg.StashAppAPIKey, nil, logger).Run(ctx)
 
 	failed := make(chan error, 1)
 	go func() {

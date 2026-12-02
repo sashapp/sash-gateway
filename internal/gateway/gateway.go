@@ -6,8 +6,10 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sashapp/sash-gateway/internal/identity"
@@ -59,10 +61,29 @@ const (
 	// many seconds as Retry-After states before its key is looked at again.
 	RefusalThrottled = "throttled"
 
+	// RefusalKeysUnavailable: the lease names a key the gateway does not hold, and the gateway
+	// could not fetch the issuer's keys to learn whether it is one of them. The same lease may be
+	// served once it can; Retry-After says when to ask again.
+	RefusalKeysUnavailable = "keys-unavailable"
+
 	// RefusalCapacity: the lease would be served, but the gateway is at the cap its sharer set on
 	// simultaneous streams. It is served again once a stream ends.
 	RefusalCapacity = "capacity"
 )
+
+// RequestReadTimeout bounds how long a client may take to send the rest of its request, its body
+// included, until the gateway has accepted its lease or api key. Without it a client that sends
+// headers and then nothing could hold a connection open forever.
+const RequestReadTimeout = 15 * time.Second
+
+// IdleWriteTimeout is how long one write of a lease-path response may block on a client that has
+// stopped reading before its connection is closed, so that a stalled client cannot hold a stream
+// slot forever.
+const IdleWriteTimeout = time.Minute
+
+// keysRetryAfter is the Retry-After of a RefusalKeysUnavailable, in seconds: the interval at which
+// an unknown key prompts the issuer's keys to be fetched again.
+const keysRetryAfter = "60"
 
 // leaseScheme is the authentication scheme a lease is presented with: "Authorization: Bearer
 // <lease>". The Authorization header keeps the lease out of access logs and query strings, and
@@ -104,6 +125,12 @@ type Config struct {
 	// Bandwidth holds the responses to every lease together to the sharer's rate, or is nil to
 	// leave them unshaped.
 	Bandwidth *limits.Shaper
+
+	// ReadTimeout is RequestReadTimeout, or another bound when not zero.
+	ReadTimeout time.Duration
+
+	// IdleWriteTimeout is the package's IdleWriteTimeout, or another bound when not zero.
+	IdleWriteTimeout time.Duration
 }
 
 // Revocations tells which leases the issuer has revoked. revocation.Feed is the one the gateway
@@ -118,15 +145,20 @@ type Revocations interface {
 // The identity endpoint is the one route it answers without credentials. A request carrying a
 // lease takes the lease path: the lease must verify, not have been revoked, be addressed to this
 // gateway, cover the scene the request names, permit the media action it asks for and not have
-// expired, and only then is the request forwarded to StashApp, without the lease and with its query rebuilt from the
-// parameters that media route accepts. Revocation is checked before scope and expiry, because a
+// expired, and only then is the request forwarded to StashApp, without the lease and with its
+// query rebuilt from the parameters that media route accepts. Revocation is checked before scope and expiry, because a
 // revoked lease is refused whatever it asks for, and expiry after scope, so that a lease a fresh
 // one could not replace is never reported as merely expired.
 //
 // A request that passes is then admitted against the lease's own limits and the sharer's stream
 // cap, and its response is metered: it draws on the lease's byte allowance, is shaped to the
 // sharer's bandwidth, and is cut off, its connection aborted, at the byte where the allowance runs
-// out, so that the client sees a failed transfer rather than a short one.
+// out, so that the client sees a failed transfer rather than a short one. A response is also cut
+// off once its lease expires or is revoked, and when its client stops reading for
+// IdleWriteTimeout, so that no response outlives the lease that admitted it.
+//
+// Until a request's lease or api key has been accepted, the client has RequestReadTimeout to send
+// all of it.
 //
 // A request carrying an ApiKey header takes the owner path instead, whether or not it also carries
 // a lease, so that the owner's credential is never ignored in favour of one. When the sharer has
@@ -144,8 +176,17 @@ func New(cfg Config) http.Handler {
 	if now == nil {
 		now = time.Now
 	}
-	limiter := limits.NewLimiter(cfg.MaxStreams, now)
+	if cfg.ReadTimeout == 0 {
+		cfg.ReadTimeout = RequestReadTimeout
+	}
+	if cfg.IdleWriteTimeout == 0 {
+		cfg.IdleWriteTimeout = IdleWriteTimeout
+	}
+	limiter := limits.NewLimiter(cfg.MaxStreams)
+	stashAppWarning := &rateLimitedLog{logger: cfg.Logger, every: time.Minute}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(cfg.ReadTimeout))
 		if r.URL.Path == identity.Path && r.URL.RawPath == "" {
 			identityHandler.ServeHTTP(w, r)
 			return
@@ -161,6 +202,12 @@ func New(cfg Config) http.Handler {
 		}
 
 		payload, err := cfg.Verifier.Verify(r.Context(), token)
+		if errors.Is(err, lease.ErrKeysUnavailable) {
+			cfg.Logger.Warn("refused a lease", "path", r.URL.Path, "error", err)
+			w.Header().Set("Retry-After", keysRetryAfter)
+			refuse(w, http.StatusServiceUnavailable, RefusalKeysUnavailable, "the issuer's keys could not be fetched; try again later")
+			return
+		}
 		if err != nil {
 			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
 			refuse(w, http.StatusUnauthorized, RefusalInvalid, "the lease is invalid")
@@ -187,18 +234,20 @@ func New(cfg Config) http.Handler {
 			refuse(w, http.StatusForbidden, RefusalOutOfScope, "the lease does not permit this request")
 			return
 		}
-		if err := claims.CheckExpiry(now()); err != nil {
+		at := now()
+		if err := claims.CheckExpiry(at); err != nil {
 			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
 			refuse(w, http.StatusUnauthorized, RefusalExpired, "the lease has expired")
 			return
 		}
 
+		until := claims.Expiry.Add(lease.ClockSkew)
 		ticket, err := limiter.Acquire(limits.Lease{
-			Token:    token,
+			ID:       claims.ID,
 			Bytes:    claims.Limits.Bytes,
 			Requests: claims.Limits.Requests,
-			Until:    claims.Expiry.Add(lease.ClockSkew),
-		}, media.action == lease.ActionStream)
+			Until:    until,
+		}, media.action == lease.ActionStream, at)
 		switch {
 		case errors.Is(err, limits.ErrCapacity):
 			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
@@ -211,17 +260,35 @@ func New(cfg Config) http.Handler {
 		}
 		defer ticket.Release()
 
+		_ = rc.SetReadDeadline(time.Time{})
+		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
 		r.Header.Del("Authorization")
 		r.URL.RawQuery = media.query
 		r.URL.ForceQuery = false
-		metered := &meteredWriter{ResponseWriter: w, ctx: r.Context(), ticket: ticket, bandwidth: cfg.Bandwidth}
+		metered := &meteredWriter{
+			ResponseWriter: w,
+			ctx:            r.Context(),
+			ticket:         ticket,
+			bandwidth:      cfg.Bandwidth,
+			idle:           cfg.IdleWriteTimeout,
+			remaining:      func() time.Duration { return until.Sub(now()) },
+			revoked: func() bool {
+				return cfg.Revocations != nil && cfg.Revocations.Revoked(claims.ID)
+			},
+			onStatus: func(status int, h http.Header) {
+				if isStashAppRefusal(status, h) {
+					stashAppWarning.warn("StashApp refused the gateway; check that SASH_GATEWAY_STASHAPP_API_KEY is StashApp's current api key",
+						"status", status)
+				}
+			},
+		}
 		defer func() {
-			if metered.cut {
-				cfg.Logger.Info("cut off a response", "path", r.URL.Path, "error", errAllowanceSpent)
+			if metered.cut != nil {
+				cfg.Logger.Info("cut off a response", "path", r.URL.Path, "error", metered.cut)
 			}
 		}()
 		cfg.StashApp.ServeHTTP(metered, r)
-		if metered.cut {
+		if metered.cut != nil {
 			panic(http.ErrAbortHandler)
 		}
 	})
@@ -237,6 +304,7 @@ func serveOwner(cfg Config, w http.ResponseWriter, r *http.Request) {
 	}
 	switch verdict, wait := cfg.Owner.Check(r, proxy.APIKeyHeader); verdict {
 	case owner.Match:
+		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 		cfg.StashApp.ServeHTTP(w, r)
 	case owner.Throttled:
 		cfg.Logger.Warn("refused an api key", "path", r.URL.Path, "client", cfg.Owner.ClientAddr(r),
@@ -247,6 +315,42 @@ func serveOwner(cfg Config, w http.ResponseWriter, r *http.Request) {
 		cfg.Logger.Warn("refused an api key", "path", r.URL.Path, "client", cfg.Owner.ClientAddr(r),
 			"error", "it is not the configured one")
 		refuse(w, http.StatusUnauthorized, RefusalWrongAPIKey, "the api key is wrong")
+	}
+}
+
+// isStashAppRefusal reports whether a response StashApp gave a permitted lease-path request means
+// it did not accept the gateway: a 401 or 403, or a redirect to its login page.
+func isStashAppRefusal(status int, h http.Header) bool {
+	switch {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return true
+	case status >= 300 && status < 400:
+		loc, err := url.Parse(h.Get("Location"))
+		return err == nil && loc.Path == "/login"
+	}
+	return false
+}
+
+// rateLimitedLog logs a warning at most once per interval, so that a misconfiguration every request
+// runs into is reported without flooding the log.
+type rateLimitedLog struct {
+	logger *slog.Logger
+	every  time.Duration
+
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (l *rateLimitedLog) warn(msg string, args ...any) {
+	l.mu.Lock()
+	now := time.Now()
+	due := l.last.IsZero() || now.Sub(l.last) >= l.every
+	if due {
+		l.last = now
+	}
+	l.mu.Unlock()
+	if due {
+		l.logger.Warn(msg, args...)
 	}
 }
 
