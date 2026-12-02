@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/sashapp/sash-gateway/internal/identity"
 	"github.com/sashapp/sash-gateway/internal/lease"
@@ -29,6 +30,10 @@ const (
 	// RefusalOutOfScope: the lease is genuine but was issued for another peer, another scene or
 	// other actions, or the request is not one a lease can permit at all.
 	RefusalOutOfScope = "out-of-scope"
+
+	// RefusalExpired: the lease is genuine and permits the request, but its expiry has passed. A
+	// fresh lease for the same scene will be served.
+	RefusalExpired = "expired"
 )
 
 // leaseScheme is the authentication scheme a lease is presented with: "Authorization: Bearer
@@ -53,14 +58,18 @@ type Config struct {
 
 	// Logger records refusals, never with the lease or any other credential.
 	Logger *slog.Logger
+
+	// Now tells the time leases are checked against for expiry. When nil, it is time.Now.
+	Now func() time.Time
 }
 
 // New returns the gateway's handler.
 //
 // The identity endpoint is the one route it answers without credentials. A request carrying a
 // lease takes the lease path: the lease must verify, be addressed to this gateway, cover the scene
-// the request names and permit the media action it asks for, and only then is the request
-// forwarded to StashApp, without the lease. Every other request is refused with a RefusalHeader
+// the request names, permit the media action it asks for and not have expired, and only then is
+// the request forwarded to StashApp, without the lease. Expiry is checked after scope, so that a
+// lease a fresh one could not replace is never reported as merely expired. Every other request is refused with a RefusalHeader
 // and reaches nothing behind the gateway. A request carrying an ApiKey header is refused even with
 // a lease, so that the owner's credential is never ignored in favour of one.
 //
@@ -69,6 +78,10 @@ type Config struct {
 func New(cfg Config) http.Handler {
 	identityHandler := identity.Handler(cfg.PairingSecret, cfg.Version)
 	peer := identity.PeerID(cfg.PairingSecret)
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == identity.Path && r.URL.RawPath == "" {
 			identityHandler.ServeHTTP(w, r)
@@ -108,6 +121,11 @@ func New(cfg Config) http.Handler {
 			refuse(w, http.StatusForbidden, RefusalOutOfScope, "the lease does not permit this request")
 			return
 		}
+		if err := claims.CheckExpiry(now()); err != nil {
+			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
+			refuse(w, http.StatusUnauthorized, RefusalExpired, "the lease has expired")
+			return
+		}
 
 		r.Header.Del("Authorization")
 		cfg.StashApp.ServeHTTP(w, r)
@@ -134,7 +152,7 @@ func refuse(w http.ResponseWriter, status int, reason, explanation string) {
 	switch reason {
 	case RefusalMissing:
 		w.Header().Set("WWW-Authenticate", leaseScheme)
-	case RefusalInvalid:
+	case RefusalInvalid, RefusalExpired:
 		w.Header().Set("WWW-Authenticate", leaseScheme+` error="invalid_token"`)
 	case RefusalOutOfScope:
 		w.Header().Set("WWW-Authenticate", leaseScheme+` error="insufficient_scope"`)

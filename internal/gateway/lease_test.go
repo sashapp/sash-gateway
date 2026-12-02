@@ -11,12 +11,19 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sashapp/sash-gateway/internal/identity"
 	"github.com/sashapp/sash-gateway/internal/lease"
 )
 
 const scene = "42"
+
+// issued is when the test leases were issued, and where the test gateway's clock starts.
+var issued = time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+
+// lifetime is how long after issued the test leases expire.
+const lifetime = 4 * time.Hour
 
 // allActions are the actions of every media route, in mediaRoutes' order.
 var allActions = []lease.Action{
@@ -33,6 +40,7 @@ type testGateway struct {
 	pub      ed25519.PublicKey
 	logs     *bytes.Buffer
 	upstream []*http.Request
+	now      time.Time
 }
 
 func newGateway(t *testing.T) *testGateway {
@@ -41,7 +49,7 @@ func newGateway(t *testing.T) *testGateway {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &testGateway{t: t, priv: priv, pub: pub, logs: &bytes.Buffer{}}
+	g := &testGateway{t: t, priv: priv, pub: pub, logs: &bytes.Buffer{}, now: issued}
 	stashApp := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		g.upstream = append(g.upstream, r.Clone(r.Context()))
 		_, _ = w.Write([]byte("media"))
@@ -52,6 +60,7 @@ func newGateway(t *testing.T) *testGateway {
 		Verifier:      lease.NewVerifier(lease.Pinned(pub)),
 		StashApp:      stashApp,
 		Logger:        slog.New(slog.NewTextHandler(g.logs, nil)),
+		Now:           func() time.Time { return g.now },
 	})
 	return g
 }
@@ -86,6 +95,7 @@ func claims(actions ...lease.Action) map[string]any {
 		"scene":         scene,
 		"stashdb_scene": "7c6f3f0e-3f4c-4f4e-9a59-0d1f6a1d1b9e",
 		"actions":       actions,
+		"exp":           issued.Add(lifetime).Unix(),
 	}
 }
 
@@ -288,6 +298,9 @@ func TestALeaseWithoutUsableScopeClaimsIsRefusedAsInvalid(t *testing.T) {
 		{"a scene with a leading zero", func(c map[string]any) { c["scene"] = "042" }},
 		{"no actions", func(c map[string]any) { delete(c, "actions") }},
 		{"actions that are not a list", func(c map[string]any) { c["actions"] = "stream" }},
+		{"no expiry", func(c map[string]any) { delete(c, "exp") }},
+		{"an expiry as a string", func(c map[string]any) { c["exp"] = "1796230800" }},
+		{"a fractional expiry", func(c map[string]any) { c["exp"] = 1796230800.5 }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

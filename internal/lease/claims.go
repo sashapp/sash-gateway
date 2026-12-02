@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"time"
 )
 
 // Action is a kind of media request a lease can permit on its scene.
@@ -25,6 +27,14 @@ const (
 // issued for this peer, this scene or this action.
 var ErrOutOfScope = errors.New("the request is outside the lease's scope")
 
+// ErrExpired is the cause of a refusal by Claims.CheckExpiry: the lease is genuine, but its expiry
+// has passed, so a fresh lease would be served where this one is not.
+var ErrExpired = errors.New("the lease has expired")
+
+// ClockSkew is how long past its expiry a lease is still accepted. It keeps a gateway whose clock
+// runs a little ahead of the issuer's from refusing leases that were only just issued.
+const ClockSkew = time.Minute
+
 // Claims are the claims of a verified lease that decide what it permits.
 type Claims struct {
 	// Peer is the peer id of the gateway the lease is addressed to.
@@ -36,19 +46,28 @@ type Claims struct {
 	// Actions are the actions the lease permits on Scene. A name this gateway does not know
 	// permits nothing.
 	Actions []Action
+
+	// Expiry is the instant the issuer set for the lease to stop being served. CheckExpiry allows
+	// ClockSkew past it.
+	Expiry time.Time
 }
 
 // claimsJSON is the wire form of the claims Claims holds. Every other claim is left to whoever
 // checks it.
 type claimsJSON struct {
-	Peer    *string   `json:"peer"`
-	Scene   *string   `json:"scene"`
-	Actions *[]Action `json:"actions"`
+	Peer    *string         `json:"peer"`
+	Scene   *string         `json:"scene"`
+	Actions *[]Action       `json:"actions"`
+	Exp     json.RawMessage `json:"exp"`
 }
 
-// ParseClaims reads the scope claims of payload, the payload of a lease Verify accepted. A lease
-// must name a peer, a scene whose id is a positive decimal without a sign or leading zeros, and an
-// array of actions; a lease that does not is refused with an error wrapping ErrInvalid.
+// ParseClaims reads the scope and expiry claims of payload, the payload of a lease Verify accepted.
+// A lease must name a peer, a scene whose id is a positive decimal without a sign or leading zeros,
+// an array of actions and an expiry; a lease that does not is refused with an error wrapping
+// ErrInvalid.
+//
+// The expiry is the JWT "exp" claim, a NumericDate, in whole seconds since the Unix epoch: a
+// fraction, an exponent, a sign or a quoted number is refused.
 //
 // The scene id is required in its one canonical spelling because it is compared with the request
 // path character for character, and StashApp would read "042" or "+42" as scene 42.
@@ -65,7 +84,23 @@ func ParseClaims(payload []byte) (Claims, error) {
 	case raw.Actions == nil:
 		return Claims{}, invalid("it lists no actions")
 	}
-	return Claims{Peer: *raw.Peer, Scene: *raw.Scene, Actions: *raw.Actions}, nil
+	expiry, ok := parseNumericDate(raw.Exp)
+	if !ok {
+		return Claims{}, invalid("it has no usable expiry")
+	}
+	return Claims{Peer: *raw.Peer, Scene: *raw.Scene, Actions: *raw.Actions, Expiry: expiry}, nil
+}
+
+// CheckExpiry returns nil while the lease is current at now, and an error wrapping ErrExpired once
+// now is ClockSkew or more past its expiry.
+//
+// It is checked for each request as it arrives: a stream that began while the lease was current is
+// not cut off when the lease expires.
+func (c Claims) CheckExpiry(now time.Time) error {
+	if now.Before(c.Expiry.Add(ClockSkew)) {
+		return nil
+	}
+	return fmt.Errorf("%w: it expired at %s", ErrExpired, c.Expiry.UTC().Format(time.RFC3339))
 }
 
 // Permit returns nil when the lease permits action on scene at the gateway whose peer id is peer,
@@ -83,6 +118,25 @@ func (c Claims) Permit(peer, scene string, action Action) error {
 		}
 	}
 	return outOfScope("it does not permit this action")
+}
+
+// maxNumericDate is the last second of the year 9999. A later expiry is refused, so that no
+// arithmetic on it can overflow time.Time.
+const maxNumericDate = 253402300799
+
+// parseNumericDate returns the instant of raw, a JSON integer of seconds since the Unix epoch
+// written in plain decimal digits, no later than maxNumericDate.
+func parseNumericDate(raw json.RawMessage) (time.Time, bool) {
+	for _, b := range raw {
+		if b < '0' || b > '9' {
+			return time.Time{}, false
+		}
+	}
+	seconds, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || seconds > maxNumericDate {
+		return time.Time{}, false
+	}
+	return time.Unix(seconds, 0), true
 }
 
 // isSceneID reports whether s is a positive decimal integer without a sign or leading zeros.
