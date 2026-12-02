@@ -58,6 +58,7 @@ key and pairing secret never end up in a log.
 | `SASH_GATEWAY_PAIRING_SECRET` | yes | The pairing secret the Sash app shows you when you share your stash. |
 | `SASH_GATEWAY_ISSUER_KEYS_URL` | one of these two | The `https` address where the Sash Server publishes its lease keys. Keys are fetched from it, so the Sash Server can rotate them without you changing anything. |
 | `SASH_GATEWAY_ISSUER_KEY` | | Instead of the URL: a single Ed25519 public key in PEM form to trust. It does not follow key rotation; it is meant for testing. |
+| `SASH_GATEWAY_REVOCATIONS_URL` | with `SASH_GATEWAY_ISSUER_KEYS_URL` | The `https` address where the Sash Server publishes the leases it has revoked. Optional only with a pinned key, in which case revoked leases are served until they expire. |
 | `SASH_GATEWAY_LISTEN_ADDR` | no | Where the gateway listens for plain HTTP, e.g. `:8080` (the default) or `127.0.0.1:8080`. Put your TLS-terminating reverse proxy in front of it. |
 | `SASH_GATEWAY_MAX_STREAMS` | no | How many viewers may stream from you at once: a whole number from 1 to 1000, or `unlimited`. Defaults to `2`. |
 | `SASH_GATEWAY_MAX_BANDWIDTH_MBIT` | no | The upload rate, in megabits per second, that everything served on leases shares: a whole number from 1 to 100000, or `unlimited`. Defaults to `20`. |
@@ -122,9 +123,11 @@ is never served on a lease.
 The payload names what the lease is for:
 
 ```json
-{"peer": "<peer id>", "scene": "42", "stashdb_scene": "<StashDB scene id>", "actions": ["stream", "sprite", "thumbnail-track"], "exp": 1796230800, "limits": {"bytes": 8589934592, "requests": 4}}
+{"jti": "<lease id>", "peer": "<peer id>", "scene": "42", "stashdb_scene": "<StashDB scene id>", "actions": ["stream", "sprite", "thumbnail-track"], "exp": 1796230800, "limits": {"bytes": 8589934592, "requests": 4}}
 ```
 
+- `jti` is the lease's unique id, which the Sash Server names it by if it [revokes](#revocation) it.
+  A lease without one is invalid.
 - `peer` is the [peer id](#identity-endpoint) of the one gateway the lease is addressed to. Any other
   gateway refuses it.
 - `scene` is the StashApp id of the one scene the lease covers, as a string of decimal digits with no
@@ -173,6 +176,30 @@ Any other parameter, a repeated one, an unusable value or a query that does not 
 `out-of-scope`. StashApp is sent the query rebuilt from the parameters that were checked, not the
 query as the client wrote it.
 
+### Revocation
+
+The Sash Server can withdraw a lease before it expires: when the lease is compromised, or when the
+gateway it is addressed to is suspended or withdrawn from sharing. It publishes the leases it has
+revoked at `SASH_GATEWAY_REVOCATIONS_URL`:
+
+```json
+{"revoked": [{"jti": "<lease id>", "exp": 1796230800}]}
+```
+
+Each entry names a lease by its `jti` and repeats its `exp`, so the feed only needs to list leases
+that have not yet expired. A feed with any unusable entry is ignored as a whole, like a failed fetch.
+
+The gateway fetches the feed when it starts and then every minute, so a revocation takes effect within
+about a minute. It does not follow redirects. What it fetches is added to the revocations it already
+holds; a revocation is dropped only once the lease it names has expired, so a feed that loses an
+entry, or comes back empty, never brings a revoked lease back.
+
+**If the feed cannot be fetched, the gateway keeps serving.** It goes on refusing the leases it
+already knows are revoked, and serves every other lease on its signature, scope and expiry alone, so
+an unreachable Sash Server never stops playback. A lease whose signature does not verify is refused
+whatever the feed says. The first failure is logged, and so is the recovery, but not every failed
+fetch in between.
+
 ### Caps
 
 The gateway bounds what you give away, on leases only. Your own use of StashApp, directly or
@@ -206,6 +233,7 @@ response alone whether a fresh lease would help:
 | --- | --- | --- |
 | `missing` | 401 | The request carried no lease. |
 | `invalid` | 401 | The lease is malformed, signed by a key the issuer does not publish, or forged. |
+| `revoked` | 401 | The lease is genuine, but the Sash Server has revoked it. Do not ask for another one. |
 | `out-of-scope` | 403 | The lease is genuine but addressed to another gateway, for another scene or for another action, or the request is not one any lease permits. |
 | `expired` | 401 | The lease is genuine and permits the request, but has expired. A fresh lease for the same scene will be served. |
 | `over-limit` | 429 | The lease is genuine, current and permits the request, but has transferred all the bytes it allows or has as many requests in flight as it permits. |
@@ -213,9 +241,10 @@ response alone whether a fresh lease would help:
 
 `over-limit` and `capacity` carry no challenge, because the lease itself is fine. 401 and 403
 responses carry a `WWW-Authenticate: Bearer` challenge, with `error="invalid_token"`
-(for `invalid` and `expired`) or `error="insufficient_scope"` where one applies. Tell `expired` from
+(for `invalid`, `revoked` and `expired`) or `error="insufficient_scope"` where one applies. Tell `expired` from
 `invalid` by `Sash-Refusal`, not by the challenge. A lease that is both expired and outside its scope
-is refused as `out-of-scope`, because a fresh lease would not help.
+is refused as `out-of-scope`, because a fresh lease would not help. A revoked lease is refused as
+`revoked` whatever it asks for.
 
 ## Running it with Docker
 
@@ -234,6 +263,7 @@ docker run -d --name sash-gateway --restart unless-stopped \
   -e SASH_GATEWAY_STASHAPP_API_KEY='<your StashApp api key, if it has one>' \
   -e SASH_GATEWAY_PAIRING_SECRET='<the pairing secret the Sash app shows you>' \
   -e SASH_GATEWAY_ISSUER_KEYS_URL='<the Sash Server lease key address>' \
+  -e SASH_GATEWAY_REVOCATIONS_URL='<the Sash Server revocation feed address>' \
   ghcr.io/sashapp/sash-gateway:latest
 ```
 

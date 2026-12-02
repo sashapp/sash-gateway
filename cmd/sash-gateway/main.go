@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	"github.com/sashapp/sash-gateway/internal/lease"
 	"github.com/sashapp/sash-gateway/internal/limits"
 	"github.com/sashapp/sash-gateway/internal/proxy"
+	"github.com/sashapp/sash-gateway/internal/revocation"
 	"github.com/sashapp/sash-gateway/internal/version"
 )
 
@@ -61,6 +63,7 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 			PairingSecret: cfg.PairingSecret,
 			Version:       version.Version,
 			Verifier:      lease.NewVerifier(issuerKeys(ctx, cfg.IssuerKeys, logger)),
+			Revocations:   revocations(ctx, cfg.RevocationsURL, logger),
 			StashApp:      proxy.New(cfg.StashAppURL, cfg.StashAppAPIKey, logger),
 			Logger:        logger,
 			MaxStreams:    cfg.MaxStreams,
@@ -114,4 +117,16 @@ func issuerKeys(ctx context.Context, source config.IssuerKeySource, logger *slog
 	published := lease.NewPublished(source.URL, nil, logger)
 	go published.Run(ctx)
 	return published
+}
+
+// revocations returns the issuer's revocation feed at u, kept fresh in the background until ctx is
+// done, or nil when no feed is configured, which only a pinned issuer key allows.
+func revocations(ctx context.Context, u *url.URL, logger *slog.Logger) gateway.Revocations {
+	if u == nil {
+		logger.Warn("no revocation feed is configured; revoked leases are served until they expire")
+		return nil
+	}
+	feed := revocation.NewFeed(u, nil, logger)
+	go feed.Run(ctx)
+	return feed
 }

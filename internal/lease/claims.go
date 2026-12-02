@@ -37,6 +37,9 @@ const ClockSkew = time.Minute
 
 // Claims are the claims of a verified lease that decide what it permits.
 type Claims struct {
+	// ID is the lease's unique id, the JWT "jti", which the issuer names it by when it revokes it.
+	ID string
+
 	// Peer is the peer id of the gateway the lease is addressed to.
 	Peer string
 
@@ -71,6 +74,7 @@ const MaxRequests = 64
 // claimsJSON is the wire form of the claims Claims holds. Every other claim is left to whoever
 // checks it.
 type claimsJSON struct {
+	ID      *string         `json:"jti"`
 	Peer    *string         `json:"peer"`
 	Scene   *string         `json:"scene"`
 	Actions *[]Action       `json:"actions"`
@@ -85,7 +89,7 @@ type limitsJSON struct {
 }
 
 // ParseClaims reads the scope and expiry claims of payload, the payload of a lease Verify accepted.
-// A lease must name a peer, a scene whose id is a positive decimal without a sign or leading zeros,
+// A lease must carry an id, name a peer, a scene whose id is a positive decimal without a sign or leading zeros,
 // an array of actions and an expiry; a lease that does not is refused with an error wrapping
 // ErrInvalid.
 //
@@ -104,6 +108,8 @@ func ParseClaims(payload []byte) (Claims, error) {
 		return Claims{}, invalid("its scope claims are malformed")
 	}
 	switch {
+	case raw.ID == nil || *raw.ID == "":
+		return Claims{}, invalid("it has no id")
 	case raw.Peer == nil || *raw.Peer == "":
 		return Claims{}, invalid("it names no peer")
 	case raw.Scene == nil || !isSceneID(*raw.Scene):
@@ -119,7 +125,7 @@ func ParseClaims(payload []byte) (Claims, error) {
 	if !ok {
 		return Claims{}, invalid("it has no usable limits")
 	}
-	return Claims{Peer: *raw.Peer, Scene: *raw.Scene, Actions: *raw.Actions, Expiry: expiry, Limits: limits}, nil
+	return Claims{ID: *raw.ID, Peer: *raw.Peer, Scene: *raw.Scene, Actions: *raw.Actions, Expiry: expiry, Limits: limits}, nil
 }
 
 // parseLimits returns the limits of raw, whose byte allowance and simultaneous requests are both
@@ -181,18 +187,18 @@ func (c Claims) Permit(peer, scene string, action Action) error {
 	return outOfScope("it does not permit this action")
 }
 
-// maxNumericDate is the last second of the year 9999. A later expiry is refused, so that no
+// MaxNumericDate is the last second of the year 9999. A later expiry is refused, so that no
 // arithmetic on it can overflow time.Time.
-const maxNumericDate = 253402300799
+const MaxNumericDate = 253402300799
 
 // parseNumericDate returns the instant of raw, a JSON integer of seconds since the Unix epoch
-// written in plain decimal digits, no later than maxNumericDate.
+// written in plain decimal digits, no later than MaxNumericDate.
 func parseNumericDate(raw json.RawMessage) (time.Time, bool) {
 	if !isDigits(raw) {
 		return time.Time{}, false
 	}
 	seconds, err := strconv.ParseInt(string(raw), 10, 64)
-	if err != nil || seconds > maxNumericDate {
+	if err != nil || seconds > MaxNumericDate {
 		return time.Time{}, false
 	}
 	return time.Unix(seconds, 0), true

@@ -32,6 +32,11 @@ const (
 	// other actions, or the request is not one a lease can permit at all.
 	RefusalOutOfScope = "out-of-scope"
 
+	// RefusalRevoked: the lease is genuine, but the issuer has revoked it, because the lease was
+	// compromised or this gateway's peer was suspended or withdrawn. Asking for another lease will
+	// not help.
+	RefusalRevoked = "revoked"
+
 	// RefusalExpired: the lease is genuine and permits the request, but its expiry has passed. A
 	// fresh lease for the same scene will be served.
 	RefusalExpired = "expired"
@@ -65,6 +70,10 @@ type Config struct {
 	// StashApp forwards a permitted request to StashApp.
 	StashApp http.Handler
 
+	// Revocations tells which leases the issuer has revoked, or is nil to serve every lease on its
+	// signature alone.
+	Revocations Revocations
+
 	// Logger records refusals, never with the lease or any other credential.
 	Logger *slog.Logger
 
@@ -79,14 +88,22 @@ type Config struct {
 	Bandwidth *limits.Shaper
 }
 
+// Revocations tells which leases the issuer has revoked. revocation.Feed is the one the gateway
+// runs with.
+type Revocations interface {
+	// Revoked reports whether the lease with the id jti has been revoked.
+	Revoked(jti string) bool
+}
+
 // New returns the gateway's handler.
 //
 // The identity endpoint is the one route it answers without credentials. A request carrying a
-// lease takes the lease path: the lease must verify, be addressed to this gateway, cover the scene
-// the request names, permit the media action it asks for and not have expired, and only then is
-// the request forwarded to StashApp, without the lease and with its query rebuilt from the
-// parameters that media route accepts. Expiry is checked after scope, so that a
-// lease a fresh one could not replace is never reported as merely expired.
+// lease takes the lease path: the lease must verify, not have been revoked, be addressed to this
+// gateway, cover the scene the request names, permit the media action it asks for and not have
+// expired, and only then is the request forwarded to StashApp, without the lease and with its query rebuilt from the
+// parameters that media route accepts. Revocation is checked before scope and expiry, because a
+// revoked lease is refused whatever it asks for, and expiry after scope, so that a lease a fresh
+// one could not replace is never reported as merely expired.
 //
 // A request that passes is then admitted against the lease's own limits and the sharer's stream
 // cap, and its response is metered: it draws on the lease's byte allowance, is shaped to the
@@ -132,6 +149,11 @@ func New(cfg Config) http.Handler {
 		if err != nil {
 			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
 			refuse(w, http.StatusUnauthorized, RefusalInvalid, "the lease is invalid")
+			return
+		}
+		if cfg.Revocations != nil && cfg.Revocations.Revoked(claims.ID) {
+			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", "the issuer has revoked it")
+			refuse(w, http.StatusUnauthorized, RefusalRevoked, "the lease has been revoked")
 			return
 		}
 
@@ -204,7 +226,7 @@ func refuse(w http.ResponseWriter, status int, reason, explanation string) {
 	switch reason {
 	case RefusalMissing:
 		w.Header().Set("WWW-Authenticate", leaseScheme)
-	case RefusalInvalid, RefusalExpired:
+	case RefusalInvalid, RefusalRevoked, RefusalExpired:
 		w.Header().Set("WWW-Authenticate", leaseScheme+` error="invalid_token"`)
 	case RefusalOutOfScope:
 		w.Header().Set("WWW-Authenticate", leaseScheme+` error="insufficient_scope"`)

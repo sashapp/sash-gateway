@@ -20,6 +20,7 @@ const (
 	EnvStashAppAPIKey = "SASH_GATEWAY_STASHAPP_API_KEY" //nolint:gosec // G101: a variable name, not a credential
 	EnvIssuerKeysURL  = "SASH_GATEWAY_ISSUER_KEYS_URL"
 	EnvIssuerKey      = "SASH_GATEWAY_ISSUER_KEY"
+	EnvRevocationsURL = "SASH_GATEWAY_REVOCATIONS_URL"
 	EnvPairingSecret  = "SASH_GATEWAY_PAIRING_SECRET"
 	EnvListenAddr     = "SASH_GATEWAY_LISTEN_ADDR"
 	EnvMaxStreams     = "SASH_GATEWAY_MAX_STREAMS"
@@ -59,6 +60,10 @@ type Config struct {
 
 	// IssuerKeys is where the Sash Server's lease verification keys come from.
 	IssuerKeys IssuerKeySource
+
+	// RevocationsURL is the https address of the issuer's revocation feed, or nil when the issuer
+	// key is pinned and no feed is configured, in which case leases are served until they expire.
+	RevocationsURL *url.URL
 
 	// PairingSecret is the single-use secret the sharer's app issued for enrolling this gateway,
 	// presented back to the Sash Server when it probes the gateway.
@@ -105,6 +110,13 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if cfg.IssuerKeys, err = issuerKeySource(getenv(EnvIssuerKeysURL), getenv(EnvIssuerKey)); err != nil {
 		errs = append(errs, err)
+	}
+	if raw := getenv(EnvRevocationsURL); raw != "" {
+		if cfg.RevocationsURL, err = httpsURL(raw); err != nil {
+			errs = append(errs, fmt.Errorf("%s %w", EnvRevocationsURL, err))
+		}
+	} else if getenv(EnvIssuerKeysURL) != "" {
+		errs = append(errs, fmt.Errorf("%s is not set; it is required with %s", EnvRevocationsURL, EnvIssuerKeysURL))
 	}
 	if cfg.PairingSecret, err = credential(getenv(EnvPairingSecret)); err != nil {
 		errs = append(errs, fmt.Errorf("%s %w", EnvPairingSecret, err))
@@ -207,7 +219,7 @@ func issuerKeySource(rawURL, rawKey string) (IssuerKeySource, error) {
 	case rawURL != "" && rawKey != "":
 		return IssuerKeySource{}, fmt.Errorf("%s and %s are both set; set exactly one", EnvIssuerKeysURL, EnvIssuerKey)
 	case rawURL != "":
-		u, err := issuerKeysURL(rawURL)
+		u, err := httpsURL(rawURL)
 		if err != nil {
 			return IssuerKeySource{}, fmt.Errorf("%s %w", EnvIssuerKeysURL, err)
 		}
@@ -221,8 +233,9 @@ func issuerKeySource(rawURL, rawKey string) (IssuerKeySource, error) {
 	}
 }
 
-// issuerKeysURL accepts only https, because whoever can answer for the key set can mint leases.
-func issuerKeysURL(raw string) (*url.URL, error) {
+// httpsURL accepts only an https address of the issuer's, because whoever can answer for the key
+// set can mint leases, and whoever can answer for the revocation feed can refuse them.
+func httpsURL(raw string) (*url.URL, error) {
 	u, err := url.Parse(raw)
 	switch {
 	case err != nil:

@@ -39,6 +39,7 @@ func validEnv() map[string]string {
 		EnvStashAppURL:    "http://stash:9999",
 		EnvStashAppAPIKey: apiKey,
 		EnvIssuerKeysURL:  "https://sash-server.example/v2/share/keys",
+		EnvRevocationsURL: "https://sash-server.example/v2/share/revocations",
 		EnvPairingSecret:  pairingSecret,
 	}
 }
@@ -63,6 +64,9 @@ func TestLoadAcceptsPublishedKeySet(t *testing.T) {
 	}
 	if cfg.IssuerKeys.Pinned != nil {
 		t.Errorf("IssuerKeys.Pinned set alongside the URL")
+	}
+	if got := cfg.RevocationsURL.String(); got != "https://sash-server.example/v2/share/revocations" {
+		t.Errorf("RevocationsURL = %q", got)
 	}
 	if cfg.PairingSecret != pairingSecret {
 		t.Errorf("PairingSecret not carried through")
@@ -149,6 +153,35 @@ func TestLoadAcceptsPinnedKey(t *testing.T) {
 	}
 }
 
+func TestLoadAcceptsPinnedKeyWithoutRevocationFeed(t *testing.T) {
+	_, pemKey := ed25519PEM(t)
+	env := validEnv()
+	delete(env, EnvIssuerKeysURL)
+	delete(env, EnvRevocationsURL)
+	env[EnvIssuerKey] = pemKey
+
+	cfg, err := load(env)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.RevocationsURL != nil {
+		t.Errorf("RevocationsURL = %q, want none", cfg.RevocationsURL)
+	}
+}
+
+func TestLoadRequiresTheRevocationFeedWithThePublishedKeySet(t *testing.T) {
+	env := validEnv()
+	delete(env, EnvRevocationsURL)
+
+	_, err := load(env)
+	if err == nil {
+		t.Fatal("Load succeeded without a revocation feed")
+	}
+	if want := EnvRevocationsURL + " is not set; it is required with " + EnvIssuerKeysURL; !strings.Contains(err.Error(), want) {
+		t.Errorf("error %q does not say %q", err, want)
+	}
+}
+
 func TestLoadAcceptsStashAppWithoutAPIKey(t *testing.T) {
 	env := validEnv()
 	delete(env, EnvStashAppAPIKey)
@@ -163,7 +196,7 @@ func TestLoadAcceptsStashAppWithoutAPIKey(t *testing.T) {
 }
 
 func TestLoadRefusesMissingValues(t *testing.T) {
-	for _, name := range []string{EnvStashAppURL, EnvIssuerKeysURL, EnvPairingSecret} {
+	for _, name := range []string{EnvStashAppURL, EnvIssuerKeysURL, EnvRevocationsURL, EnvPairingSecret} {
 		t.Run(name, func(t *testing.T) {
 			env := validEnv()
 			delete(env, name)
@@ -217,6 +250,11 @@ func TestLoadRefusesUnusableValues(t *testing.T) {
 		{"key set url over http", EnvIssuerKeysURL, "http://sash-server.example/keys", "must be an https URL"},
 		{"key set url without host", EnvIssuerKeysURL, "https:///keys", "must name a host"},
 		{"key set url with credentials", EnvIssuerKeysURL, "https://u:p@sash-server.example/keys", "must not contain credentials"},
+		{"revocations url over http", EnvRevocationsURL, "http://sash-server.example/revocations", "must be an https URL"},
+		{"revocations url not a url", EnvRevocationsURL, "https://[::1", "is not a URL"},
+		{"revocations url without host", EnvRevocationsURL, "https:///revocations", "must name a host"},
+		{"revocations url with credentials", EnvRevocationsURL, "https://u:p@sash-server.example/revocations", "must not contain credentials"},
+		{"revocations url with fragment", EnvRevocationsURL, "https://sash-server.example/revocations#x", "must not have a fragment"},
 		{"pinned key not pem", EnvIssuerKey, "MCowBQYDK2VwAyEA", "is not a PEM-encoded public key"},
 		{"pinned key wrong block", EnvIssuerKey, strings.Replace(ed25519Key, "PUBLIC KEY", "PRIVATE KEY", 2), `not "PRIVATE KEY"`},
 		{"pinned key garbled", EnvIssuerKey, "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n", "is not a well-formed public key"},
@@ -275,6 +313,7 @@ func TestLoadNeverEchoesConfiguredValues(t *testing.T) {
 		EnvStashAppURL:    "http://user:hunter2@stash:9999",
 		EnvStashAppAPIKey: apiKey + " ",
 		EnvIssuerKeysURL:  "http://issuer-secret-host/keys",
+		EnvRevocationsURL: "http://u:revocation-secret@sash-server.example/revocations",
 		EnvPairingSecret:  pairingSecret + "\n",
 	}
 
@@ -282,7 +321,7 @@ func TestLoadNeverEchoesConfiguredValues(t *testing.T) {
 	if err == nil {
 		t.Fatal("Load accepted an unusable configuration")
 	}
-	for _, leaked := range []string{"hunter2", apiKey, pairingSecret, "issuer-secret-host"} {
+	for _, leaked := range []string{"hunter2", apiKey, pairingSecret, "issuer-secret-host", "revocation-secret"} {
 		if strings.Contains(err.Error(), leaked) {
 			t.Errorf("error %q contains the configured value %q", err, leaked)
 		}
