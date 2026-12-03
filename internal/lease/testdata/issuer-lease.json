@@ -1,0 +1,37 @@
+{
+    "keys": {
+        "keys": [
+            {
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": "Zz-XTpLEFY0Lp6vWEJHdWjnVI49AqNR09VWf7NIfiZ4",
+                "kid": "QppxgE52GQHS-S-WGVXKbV7GGuJllL8uKySZnv74Lwc",
+                "use": "sig",
+                "alg": "EdDSA"
+            }
+        ]
+    },
+    "lease": "eyJraWQiOiJRcHB4Z0U1MkdRSFMtUy1XR1ZYS2JWN0dHdUpsbEw4dUt5U1pudjc0THdjIiwiYWxnIjoiRWREU0EifQ.eyJqdGkiOiJpc3N1ZXItZml4dHVyZSIsInN1YiI6ImZpeHR1cmUtYWNjb3VudCIsInBlZXIiOiJmaXh0dXJlLXBlZXIiLCJzY2VuZSI6IjQyIiwic3Rhc2hkYl9zY2VuZSI6IjZhMWY2YjFlLTRjNWQtNGUyZi05YTNiLTJjN2Q4ZTlmMGExYiIsImFjdGlvbnMiOlsic3RyZWFtIiwicHJldmlldyIsImFuaW1hdGVkLXByZXZpZXciLCJzcHJpdGUiLCJ0aHVtYm5haWwtdHJhY2siLCJjaGFwdGVyLXRyYWNrIiwiY2FwdGlvbnMiLCJjb3ZlciJdLCJsaW1pdHMiOnsiYnl0ZXMiOjg1ODk5MzQ1OTIsInJlcXVlc3RzIjo0fSwiaWF0Ijo0MTAyNDMwNDAwLCJleHAiOjQxMDI0NDQ4MDB9.QkQlupZkZFb5-aQbU8RFN5OL2vrExkWxjZB2Jj88oSgWCZoHLktsDis44YcjjcNYxYdMH5GGt5Flti2100-BBA",
+    "expect": {
+        "jti": "issuer-fixture",
+        "sub": "fixture-account",
+        "peer": "fixture-peer",
+        "scene": "42",
+        "stashdb_scene": "6a1f6b1e-4c5d-4e2f-9a3b-2c7d8e9f0a1b",
+        "actions": [
+            "stream",
+            "preview",
+            "animated-preview",
+            "sprite",
+            "thumbnail-track",
+            "chapter-track",
+            "captions",
+            "cover"
+        ],
+        "exp": 4102444800,
+        "limits": {
+            "bytes": 8589934592,
+            "requests": 4
+        }
+    }
+}
