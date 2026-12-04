@@ -62,6 +62,13 @@ services:
       - ./stash/cache:/cache
       - ./stash/generated:/generated
       - /path/to/your/media:/media:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9999/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
 
   sash-gateway:
     image: ghcr.io/sashapp/sash-gateway:0.1
@@ -71,7 +78,8 @@ services:
       - stash
       - edge
     depends_on:
-      - stash
+      stash:
+        condition: service_healthy
 
   caddy:
     image: caddy:2
