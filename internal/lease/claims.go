@@ -74,6 +74,7 @@ const MaxRequests = 64
 // claimsJSON is the wire form of the claims Claims holds. Every other claim is left to whoever
 // checks it.
 type claimsJSON struct {
+	Use     json.RawMessage `json:"use"`
 	ID      *string         `json:"jti"`
 	Peer    *string         `json:"peer"`
 	Scene   *string         `json:"scene"`
@@ -102,12 +103,18 @@ type limitsJSON struct {
 //
 // The scene id is required in its one canonical spelling because it is compared with the request
 // path character for character, and StashApp would read "042" or "+42" as scene 42.
+//
+// A lease states no "use". A token that states one, whatever it is and null included, is another kind of token the
+// issuer signs, a library token among them, and is refused with an error wrapping ErrOutOfScope
+// before any other claim is read, so that no such token is ever taken for a lease.
 func ParseClaims(payload []byte) (Claims, error) {
 	var raw claimsJSON
 	if err := json.Unmarshal(payload, &raw); err != nil {
 		return Claims{}, invalid("its scope claims are malformed")
 	}
 	switch {
+	case raw.Use != nil:
+		return Claims{}, outOfScope("it states a use, so it is not a lease")
 	case raw.ID == nil || *raw.ID == "":
 		return Claims{}, invalid("it has no id")
 	case raw.Peer == nil || *raw.Peer == "":

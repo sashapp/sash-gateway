@@ -1,0 +1,22 @@
+{
+    "keys": {
+        "keys": [
+            {
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": "JfaP8PcUCSu7DUrBNxkwLYQsLf2-cG36w_LjHHvXMHA",
+                "kid": "29TRHmSTlejpiUN04xL2ozcxu9pyQRENnk0IS1kRkrc",
+                "use": "sig",
+                "alg": "EdDSA"
+            }
+        ]
+    },
+    "token": "eyJraWQiOiIyOVRSSG1TVGxlanBpVU4wNHhMMm96Y3h1OXB5UVJFTm5rMElTMWtSa3JjIiwiYWxnIjoiRWREU0EifQ.eyJqdGkiOiJpc3N1ZXItbGlicmFyeS1maXh0dXJlIiwic3ViIjoiZml4dHVyZS1hY2NvdW50IiwicGVlciI6ImZpeHR1cmUtcGVlciIsInVzZSI6ImxpYnJhcnkiLCJpYXQiOjQxMDI0NDQyMDAsImV4cCI6NDEwMjQ0NDgwMH0.KFzoB86XkBHO8rpmZUhoceRJMLlTTDexz3HpI_ZMZolZaRyWhlTSVE2qxsQw5C1VFrWQ9b73UZrcDgSfHLr3CQ",
+    "expect": {
+        "jti": "issuer-library-fixture",
+        "sub": "fixture-account",
+        "peer": "fixture-peer",
+        "use": "library",
+        "exp": 4102444800
+    }
+}

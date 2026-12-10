@@ -71,6 +71,10 @@ const (
 	RefusalCapacity = "capacity"
 )
 
+// LibraryPath is the library route: the one route a library token is accepted on, and on which
+// nothing else is.
+const LibraryPath = "/.well-known/sash-gateway/library"
+
 // RequestReadTimeout bounds how long a client may take to send the rest of its request, its body
 // included, until the gateway has accepted its lease or api key. Without it a client that sends
 // headers and then nothing could hold a connection open forever.
@@ -104,6 +108,10 @@ type Config struct {
 
 	// StashApp forwards a permitted request to StashApp.
 	StashApp http.Handler
+
+	// Library answers the library route once its library token has been accepted, or is nil to
+	// answer it 404 after the token has been checked all the same.
+	Library http.Handler
 
 	// Owner checks the api key of requests on the owner pass-through, or is nil when the sharer
 	// has not enabled it.
@@ -165,6 +173,11 @@ type Revocations interface {
 // enabled the pass-through and the key is the configured one, the request is forwarded to StashApp
 // as it is, with no allowlist, limit or cap; otherwise it is refused and nothing is forwarded.
 //
+// The library route is decided before either path: it is answered only on a library token, which
+// must verify, not have been revoked, be addressed to this gateway and not have expired, and is
+// refused to a lease, to an api key and to every other request. A library token is refused on every
+// other route, as a token stating a "use" is never read as a lease.
+//
 // Every other request is refused with a RefusalHeader and reaches nothing behind the gateway.
 //
 // Paths are matched exactly as received: a request is not cleaned or redirected, so no other
@@ -191,6 +204,10 @@ func New(cfg Config) http.Handler {
 			identityHandler.ServeHTTP(w, r)
 			return
 		}
+		if r.URL.Path == LibraryPath && r.URL.RawPath == "" {
+			serveLibrary(cfg, peer, now, w, r)
+			return
+		}
 		if len(r.Header.Values(proxy.APIKeyHeader)) > 0 {
 			serveOwner(cfg, w, r)
 			return
@@ -214,6 +231,11 @@ func New(cfg Config) http.Handler {
 			return
 		}
 		claims, err := lease.ParseClaims(payload)
+		if errors.Is(err, lease.ErrOutOfScope) {
+			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
+			refuse(w, http.StatusForbidden, RefusalOutOfScope, "the lease does not permit this request")
+			return
+		}
 		if err != nil {
 			cfg.Logger.Info("refused a lease", "path", r.URL.Path, "error", err)
 			refuse(w, http.StatusUnauthorized, RefusalInvalid, "the lease is invalid")
@@ -292,6 +314,71 @@ func New(cfg Config) http.Handler {
 			panic(http.ErrAbortHandler)
 		}
 	})
+}
+
+// serveLibrary answers a request on the library route: it hands it to cfg.Library once it carries
+// a library token addressed to peer that is genuine, not revoked and current at now(), and refuses
+// it otherwise with the same reasons a lease is refused for, so that a client tells an expired
+// token, which a fresh one replaces, from one that will not be served.
+//
+// An api key is refused here without being looked at, whether or not the owner pass-through is
+// enabled: the library is read with a library token alone. Nothing the request carries is passed
+// on, and nothing reaches StashApp but what cfg.Library asks of it.
+func serveLibrary(cfg Config, peer string, now func() time.Time, w http.ResponseWriter, r *http.Request) {
+	if len(r.Header.Values(proxy.APIKeyHeader)) > 0 {
+		cfg.Logger.Info("refused an api key", "path", r.URL.Path, "error", "the library is read with a library token only")
+		refuse(w, http.StatusForbidden, RefusalOutOfScope, "the library is read with a library token only")
+		return
+	}
+	token, ok := bearerToken(r.Header)
+	if !ok {
+		refuse(w, http.StatusUnauthorized, RefusalMissing, "a library token is required")
+		return
+	}
+	payload, err := cfg.Verifier.Verify(r.Context(), token)
+	if errors.Is(err, lease.ErrKeysUnavailable) {
+		cfg.Logger.Warn("refused a library token", "path", r.URL.Path, "error", err)
+		w.Header().Set("Retry-After", keysRetryAfter)
+		refuse(w, http.StatusServiceUnavailable, RefusalKeysUnavailable, "the issuer's keys could not be fetched; try again later")
+		return
+	}
+	if err != nil {
+		cfg.Logger.Info("refused a library token", "path", r.URL.Path, "error", err)
+		refuse(w, http.StatusUnauthorized, RefusalInvalid, "the library token is invalid")
+		return
+	}
+	claims, err := lease.ParseLibraryClaims(payload)
+	if err == nil && cfg.Revocations != nil && cfg.Revocations.Revoked(claims.ID) {
+		cfg.Logger.Info("refused a library token", "path", r.URL.Path, "error", "the issuer has revoked it")
+		refuse(w, http.StatusUnauthorized, RefusalRevoked, "the library token has been revoked")
+		return
+	}
+	if err == nil {
+		err = claims.Permit(peer)
+	}
+	switch {
+	case errors.Is(err, lease.ErrOutOfScope):
+		cfg.Logger.Info("refused a library token", "path", r.URL.Path, "error", err)
+		refuse(w, http.StatusForbidden, RefusalOutOfScope, "the token does not permit reading the library")
+		return
+	case err != nil:
+		cfg.Logger.Info("refused a library token", "path", r.URL.Path, "error", err)
+		refuse(w, http.StatusUnauthorized, RefusalInvalid, "the library token is invalid")
+		return
+	}
+	if err := claims.CheckExpiry(now()); err != nil {
+		cfg.Logger.Info("refused a library token", "path", r.URL.Path, "error", err)
+		refuse(w, http.StatusUnauthorized, RefusalExpired, "the library token has expired")
+		return
+	}
+	if cfg.Library == nil {
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "this gateway does not serve its library", http.StatusNotFound)
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
+	r.Header.Del("Authorization")
+	cfg.Library.ServeHTTP(w, r)
 }
 
 // serveOwner answers a request on the owner path: it forwards it to StashApp when the pass-through
