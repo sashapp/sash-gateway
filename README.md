@@ -30,6 +30,9 @@ request whether it may reach StashApp at all.
   StashApp api key is forwarded to StashApp unrestricted, so your own Sash app reaches your whole
   library through the gateway. The key is checked by the gateway itself, in constant time, before
   anything is forwarded, and repeated failures are throttled. The pass-through is off by default.
+- **Shows you your own library, to share from.** Your Sash app reads the library it publishes from
+  through the gateway, on a *library token* the Sash Server signs for you alone, so sharing needs no
+  StashApp address or api key on your phone. See [Library route](#library-route).
 - **Answers one unauthenticated question:** its identity and version, which the Sash Server uses to
   check that the gateway is reachable and paired with your account.
 
@@ -37,7 +40,8 @@ request whether it may reach StashApp at all.
 
 - **It never forwards a lease to GraphQL**, StashApp's interface or its configuration, and never
   forwards anything that lists, searches, reads or changes library data. A lease reveals nothing about
-  your library beyond the one scene it names.
+  your library beyond the one scene it names. The only listing of your library is the library route's
+  own fixed query, answered on a library token and refused to every lease.
 - **It never transcodes.** Transcoded and segmented streams are refused, so a lease can never make
   your machine run ffmpeg.
 - **It never sends your api key anywhere.** The key is added to requests going to StashApp, and
@@ -253,7 +257,7 @@ response alone whether a fresh lease would help:
 
 | `Sash-Refusal` | Status | Meaning |
 | --- | --- | --- |
-| `missing` | 401 | The request carried no lease. |
+| `missing` | 401 | The request carried no lease, or no library token on the library route. |
 | `invalid` | 401 | The lease is malformed, signed by a key the issuer does not publish, or forged. |
 | `revoked` | 401 | The lease is genuine, but the Sash Server has revoked it. Do not ask for another one. |
 | `out-of-scope` | 403 | The lease is genuine but addressed to another gateway, for another scene or for another action, or the request is not one any lease permits. |
@@ -269,6 +273,74 @@ responses carry a `WWW-Authenticate: Bearer` challenge, with `error="invalid_tok
 `invalid` by `Sash-Refusal`, not by the challenge. A lease that is both expired and outside its scope
 is refused as `out-of-scope`, because a fresh lease would not help. A revoked lease is refused as
 `revoked` whatever it asks for.
+
+## Library route
+
+`GET /.well-known/sash-gateway/library` answers your library, one page at a time, as your own Sash app
+needs it to let you choose what to share and to publish it. It is answered whether or not the owner
+pass-through is enabled.
+
+### The library token
+
+The route takes a *library token* as `Authorization: Bearer <token>`, and nothing else: not a lease,
+and not your api key, which is refused there without being looked at. The Sash Server issues a library
+token only to the account the gateway is paired with. It is signed with the same keys as a lease and
+has the same header, and its payload is
+
+| Claim | Meaning |
+| --- | --- |
+| `jti` | The token's unique id, which the revocation feed names it by. |
+| `sub` | The account it was issued to. The gateway does not read it. |
+| `peer` | The peer id of the one gateway it is addressed to. |
+| `use` | `library`. |
+| `exp` | When it stops being accepted, ten minutes after it was issued. |
+
+It is refused, with the reasons and statuses in [Refusals](#refusals), when it does not verify, has
+been revoked, is addressed to another gateway (`out-of-scope`) or has expired (`expired`, and the app
+asks for another). A lease is `out-of-scope` on the library route. The other way round, **a token that
+states any `use` is never read as a lease**: it is `out-of-scope` on every media route and on GraphQL,
+so a library token shows a library and plays nothing.
+
+### What it answers
+
+The route reads StashApp with one query of its own, 250 scenes a page in the order they were added.
+The only thing it takes from the request is the page number, `?page=<n>` from 1 to 100000, and an
+absent one is page 1. Any other parameter, a body, or another method is refused with 400 or 405, and
+StashApp is not asked anything. It answers:
+
+```json
+{
+  "scenes": [
+    {
+      "scene": "42",
+      "stashDbScene": "5b0d1a7c-0000-4000-8000-000000000001",
+      "videoCodec": "h264", "audioCodec": "aac", "container": "mp4",
+      "width": 1920, "height": 1080, "duration": 1834.5, "size": 3000000000,
+      "title": "…", "date": "2024-05-01",
+      "studio": {"id": "3", "name": "…"},
+      "performers": [{"id": "7", "name": "…"}],
+      "tags": [{"id": "9", "name": "…"}]
+    }
+  ],
+  "unmatched": 2,
+  "total": 578,
+  "next": 2
+}
+```
+
+- `scenes` are the page's scenes matched to a StashDB scene (a `stash_ids` entry whose endpoint is
+  `stashdb.org`), with the facts of their first file. A matched scene without a file is left out.
+- `unmatched` is how many of **this page's** scenes are not matched to StashDB; `total` is how many
+  scenes the library holds. `next` is the following page, or `null` on the last.
+- `audioCodec`, `title`, `date` and `studio` are `null` where StashApp has none.
+
+**It never carries a file path, a file name, a rating, a play count or an o-count**: the query does not
+ask StashApp for them. Titles and names go only to the holder of the token, your own app; the Sash
+Server is sent ids and file facts.
+
+If StashApp cannot be read — it is down, refuses the api key, or answers with errors — the route
+answers `502`, never an empty library, so the app does not take your library for empty and withdraw
+what you shared. Answers carry `Cache-Control: no-store`.
 
 ## Owner pass-through
 

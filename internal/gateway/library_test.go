@@ -1,14 +1,19 @@
 package gateway
 
 import (
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/sashapp/sash-gateway/internal/identity"
 	"github.com/sashapp/sash-gateway/internal/lease"
+	"github.com/sashapp/sash-gateway/internal/library"
+	"github.com/sashapp/sash-gateway/internal/owner"
 )
 
 // libraryGateway is a test gateway whose library route answers "library" and records the requests
@@ -193,5 +198,38 @@ func TestAGatewayWithoutALibraryAnswersNotFoundAfterTheToken(t *testing.T) {
 	g.assertRefused(g.serve(get(t, LibraryPath, "")), http.StatusUnauthorized, RefusalMissing)
 	if rec := g.serve(get(t, LibraryPath, g.sign(libraryClaims()))); rec.Code != http.StatusNotFound {
 		t.Errorf("status = %d", rec.Code)
+	}
+}
+
+// share/media-gateway, "The gateway answers its owner's library on a library token": the real
+// library handler answers behind the token, with the owner pass-through off and on, and nothing but
+// its own query reaches StashApp.
+func TestTheLibraryIsAnsweredWithOrWithoutTheOwnerPassThrough(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		var reached []*http.Request
+		stashApp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			reached = append(reached, r.Clone(r.Context()))
+			_, _ = w.Write([]byte(`{"data":{"findScenes":{"count":1,"scenes":[{"id":"42","stash_ids":[{"endpoint":"https://stashdb.org/graphql","stash_id":"5b0d1a7c-0000-4000-8000-000000000001"}],"files":[{"video_codec":"h264","audio_codec":"aac","format":"mp4","width":1,"height":1,"duration":1,"size":1}],"performers":[],"tags":[]}]}}}`))
+		}))
+		base, _ := url.Parse(stashApp.URL)
+		g := newGatewayWith(t, func(cfg *Config) {
+			cfg.Library = library.New(base, ownerKey, stashApp.Client(), slog.New(slog.DiscardHandler))
+			if enabled {
+				cfg.Owner = owner.NewGuard(ownerKey, nil, nil)
+			}
+		})
+
+		rec := g.serve(get(t, LibraryPath+"?page=1", g.sign(libraryClaims())))
+		stashApp.Close()
+
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"stashDbScene":"5b0d1a7c-0000-4000-8000-000000000001"`) {
+			t.Errorf("pass-through %v: status = %d, body %q", enabled, rec.Code, rec.Body)
+		}
+		if len(reached) != 1 || reached[0].URL.Path != "/graphql" || reached[0].Header.Get("Authorization") != "" {
+			t.Errorf("pass-through %v: StashApp was reached %d times", enabled, len(reached))
+		}
+		if n := g.reached(); n != 0 {
+			t.Errorf("pass-through %v: %d requests went through the media proxy", enabled, n)
+		}
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/sashapp/sash-gateway/internal/config"
 	"github.com/sashapp/sash-gateway/internal/gateway"
 	"github.com/sashapp/sash-gateway/internal/lease"
+	"github.com/sashapp/sash-gateway/internal/library"
 	"github.com/sashapp/sash-gateway/internal/limits"
 	"github.com/sashapp/sash-gateway/internal/owner"
 	"github.com/sashapp/sash-gateway/internal/proxy"
@@ -68,6 +69,7 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 			Revocations:   revocations(ctx, cfg.RevocationsURL, logger),
 			Owner:         ownerGuard(cfg),
 			StashApp:      proxy.New(cfg.StashAppURL, cfg.StashAppAPIKey, logger),
+			Library:       library.New(cfg.StashAppURL, cfg.StashAppAPIKey, nil, logger),
 			Logger:        logger,
 			MaxStreams:    cfg.MaxStreams,
 			Bandwidth:     bandwidth(cfg.MaxBandwidth),
