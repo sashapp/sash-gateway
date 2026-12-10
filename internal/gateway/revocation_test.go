@@ -156,9 +156,12 @@ func waitFor(t *testing.T, done func() bool) {
 	}
 }
 
+// The feed keeps a revocation by the real clock, not the test gateway's, so the one it serves here
+// expires an hour from now rather than when the test lease does: a fixed date would be dropped by
+// the feed as soon as it had passed.
 func TestALeaseOnTheFeedIsRefusedOnceTheGatewayHasFetchedIt(t *testing.T) {
 	fs := newFeedServer(t)
-	fs.serve(http.StatusOK, `{"revoked":[{"jti":"lease-1","exp":`+strconv.FormatInt(issued.Add(lifetime).Unix(), 10)+`}]}`)
+	fs.serve(http.StatusOK, `{"revoked":[{"jti":"lease-1","exp":`+strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10)+`}]}`)
 	feed := fs.run(t)
 	waitFor(t, func() bool { return feed.Revoked("lease-1") })
 	g := newGatewayWith(t, func(cfg *Config) { cfg.Revocations = feed })
