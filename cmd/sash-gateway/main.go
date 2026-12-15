@@ -69,6 +69,7 @@ func serve(cfg config.Config, logger *slog.Logger) error {
 			Revocations:   revocations(ctx, cfg.RevocationsURL, logger),
 			Owner:         ownerGuard(cfg),
 			StashApp:      proxy.New(cfg.StashAppURL, cfg.StashAppAPIKey, logger),
+			OwnerStashApp: proxy.ForOwner(cfg.StashAppURL, cfg.StashAppAPIKey, logger),
 			Library:       library.New(cfg.StashAppURL, cfg.StashAppAPIKey, nil, logger),
 			Logger:        logger,
 			MaxStreams:    cfg.MaxStreams,

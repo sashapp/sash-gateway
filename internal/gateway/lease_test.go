@@ -103,6 +103,7 @@ func newGatewayWith(t *testing.T, configure func(*Config)) *testGateway {
 		Version:       "v1.2.3",
 		Verifier:      lease.NewVerifier(lease.Pinned(pub)),
 		StashApp:      stashApp,
+		OwnerStashApp: stashApp,
 		Logger:        slog.New(slog.NewTextHandler(&lockedWriter{w: g.logs, mu: &g.mu}, nil)),
 		Now:           func() time.Time { return g.now },
 	}

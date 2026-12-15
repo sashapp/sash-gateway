@@ -23,9 +23,10 @@ const apiKey = "stash+key/with=odd?chars&more"
 var keyForms = []string{apiKey, url.QueryEscape(apiKey), url.PathEscape(apiKey)}
 
 type gateway struct {
-	url    string
-	logs   *bytes.Buffer
-	client *http.Client
+	url      string
+	stashURL string
+	logs     *bytes.Buffer
+	client   *http.Client
 }
 
 func newGateway(t *testing.T, key string, upstream http.Handler) gateway {
@@ -37,17 +38,32 @@ func newGateway(t *testing.T, key string, upstream http.Handler) gateway {
 
 func newGatewayTo(t *testing.T, key, stashURL string) gateway {
 	t.Helper()
+	return newGatewayWith(t, New, key, stashURL)
+}
+
+// newOwnerGateway is newGateway forwarding as ForOwner does.
+func newOwnerGateway(t *testing.T, key string, upstream http.Handler) gateway {
+	t.Helper()
+	stash := httptest.NewServer(upstream)
+	t.Cleanup(stash.Close)
+	return newGatewayWith(t, ForOwner, key, stash.URL)
+}
+
+// newGatewayWith serves a gateway built by build in front of StashApp at stashURL.
+func newGatewayWith(t *testing.T, build func(*url.URL, string, *slog.Logger) http.Handler, key, stashURL string) gateway {
+	t.Helper()
 	target, err := url.Parse(stashURL)
 	if err != nil {
 		t.Fatalf("parse StashApp URL: %v", err)
 	}
 	logs := &bytes.Buffer{}
 	logger := slog.New(slog.NewTextHandler(logs, nil))
-	gw := httptest.NewServer(New(target, key, logger))
+	gw := httptest.NewServer(build(target, key, logger))
 	t.Cleanup(gw.Close)
 	return gateway{
-		url:  gw.URL,
-		logs: logs,
+		url:      gw.URL,
+		stashURL: stashURL,
+		logs:     logs,
 		client: &http.Client{
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 			Timeout:       10 * time.Second,
@@ -333,6 +349,85 @@ func TestForwardedRequestCarriesOnlyTheConfiguredKey(t *testing.T) {
 		t.Errorf("Accept-Encoding = %q, want none so the response can be searched", ae)
 	}
 	for _, name := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded"} {
+		if v := got.Header.Get(name); v != "" {
+			t.Errorf("%s = %q, want the client kept from StashApp", name, v)
+		}
+	}
+	if stashHost := strings.TrimPrefix(g.stashURL, "http://"); got.Host != stashHost {
+		t.Errorf("Host = %q, want StashApp's own %q", got.Host, stashHost)
+	}
+}
+
+// urlBuildingStash answers with the base URL StashApp would build its stream, preview and
+// screenshot URLs from: the scheme from X-Forwarded-Proto and the host from Host. It echoes the
+// X-Forwarded-Proto it received in Seen-Proto.
+func urlBuildingStash() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Seen-Proto", r.Header.Get("X-Forwarded-Proto"))
+		scheme := "http"
+		if r.Header.Get("X-Forwarded-Proto") == "https" {
+			scheme = "https"
+		}
+		_, _ = io.WriteString(w, scheme+"://"+r.Host+"/scene/478/stream") //nolint:gosec // G705: a test double echoing what it was sent
+	})
+}
+
+func TestTheOwnersUrlsAddressTheGateway(t *testing.T) {
+	tests := []struct {
+		name, host, proto, want, wantProto string
+	}{
+		{"behind a TLS proxy", "sash-gateway.example.com", "https", "https://sash-gateway.example.com/scene/478/stream", "https"},
+		{"behind a plain proxy", "gateway.lan:8080", "http", "http://gateway.lan:8080/scene/478/stream", "http"},
+		{"reached directly", "gateway.lan:8080", "", "http://gateway.lan:8080/scene/478/stream", "http"},
+		{"an unknown scheme stated", "gateway.lan:8080", "gopher", "http://gateway.lan:8080/scene/478/stream", "http"},
+	}
+	g := newOwnerGateway(t, apiKey, urlBuildingStash())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, g.url+"/graphql", nil)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			req.Host = tt.host
+			if tt.proto != "" {
+				req.Header.Set("X-Forwarded-Proto", tt.proto)
+			}
+			res := g.do(t, req)
+
+			if string(res.body) != tt.want {
+				t.Errorf("StashApp built %q, want %q", res.body, tt.want)
+			}
+			if got := res.header.Get("Seen-Proto"); got != tt.wantProto {
+				t.Errorf("X-Forwarded-Proto = %q, want %q", got, tt.wantProto)
+			}
+		})
+	}
+}
+
+func TestTheOwnerIsOtherwiseForwardedAsByNew(t *testing.T) {
+	stash := &recordingStash{}
+	g := newOwnerGateway(t, apiKey, stash)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, g.url+"/scene/7/stream?apikey=forged", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set(APIKeyHeader, "forged")
+	req.Header.Set("X-Forwarded-For", "203.0.113.7")
+	req.Header.Set("X-Forwarded-Host", "elsewhere.example.com")
+	g.do(t, req)
+
+	got := stash.req
+	if got == nil {
+		t.Fatal("the request did not reach StashApp")
+	}
+	if values := got.Header.Values(APIKeyHeader); len(values) != 1 || values[0] != apiKey {
+		t.Errorf("ApiKey headers = %q, want only the configured key", values)
+	}
+	if got.URL.Query().Has("apikey") {
+		t.Errorf("the client's apikey parameter was forwarded: %s", got.URL.RawQuery)
+	}
+	for _, name := range []string{"X-Forwarded-For", "X-Forwarded-Host", "Forwarded"} {
 		if v := got.Header.Get(name); v != "" {
 			t.Errorf("%s = %q, want the client kept from StashApp", name, v)
 		}

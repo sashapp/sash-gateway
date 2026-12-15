@@ -106,8 +106,12 @@ type Config struct {
 	// Verifier checks that a lease was signed by the issuer.
 	Verifier *lease.Verifier
 
-	// StashApp forwards a permitted request to StashApp.
+	// StashApp forwards a permitted request on a lease to StashApp.
 	StashApp http.Handler
+
+	// OwnerStashApp forwards a request on the owner pass-through to StashApp, telling it the
+	// address the owner reached the gateway by. It is only used when Owner is set.
+	OwnerStashApp http.Handler
 
 	// Library answers the library route once its library token has been accepted, or is nil to
 	// answer it 404 after the token has been checked all the same.
@@ -392,7 +396,7 @@ func serveOwner(cfg Config, w http.ResponseWriter, r *http.Request) {
 	switch verdict, wait := cfg.Owner.Check(r, proxy.APIKeyHeader); verdict {
 	case owner.Match:
 		_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
-		cfg.StashApp.ServeHTTP(w, r)
+		cfg.OwnerStashApp.ServeHTTP(w, r)
 	case owner.Throttled:
 		cfg.Logger.Warn("refused an api key", "path", r.URL.Path, "client", cfg.Owner.ClientAddr(r),
 			"error", "too many wrong api keys")

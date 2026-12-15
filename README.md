@@ -351,6 +351,10 @@ and leave its api key as it is: the app already sends the key in an `ApiKey` hea
 - **A request carrying an `ApiKey` header takes the owner path**, whether or not it also carries a
   lease. When the key is your StashApp api key, the request is forwarded to StashApp as it is:
   GraphQL, mutations, every route. No allowlist, lease limit, stream cap or bandwidth cap applies.
+- **StashApp's URLs point at the gateway.** On this path the gateway tells StashApp the address you
+  reached it by (your `Host` and the scheme your proxy states in `X-Forwarded-Proto`), so the stream,
+  preview and screenshot URLs StashApp hands out address the gateway rather than the address the
+  gateway reaches StashApp at.
 - **The header is the only credential.** StashApp's `apikey` query parameter is not accepted, and no
   lease ever opens this path. StashApp's browser interface, which signs in with a cookie, is not
   served.

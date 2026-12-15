@@ -151,6 +151,34 @@ func TestTheRightApiKeyBesideAWrongOneIsRefused(t *testing.T) {
 // TestALeaseDoesNotUnlockThePassThrough sends, with the pass-through on, a valid lease and no api
 // key header to routes outside the allowlist, including with the owner's key in the query string,
 // which StashApp would accept but the gateway does not.
+func TestEachPathForwardsThroughItsOwnForwarder(t *testing.T) {
+	var lease, owner int
+	g := newOwnerGateway(t, nil, func(cfg *Config) {
+		stashApp, ownerStashApp := cfg.StashApp, cfg.OwnerStashApp
+		cfg.StashApp = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			lease++
+			stashApp.ServeHTTP(w, r)
+		})
+		cfg.OwnerStashApp = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			owner++
+			ownerStashApp.ServeHTTP(w, r)
+		})
+	})
+
+	if rec := g.serve(ownerRequest(t, http.MethodGet, "/scene/"+scene+"/stream", ownerKey, "198.51.100.1")); rec.Code != http.StatusOK {
+		t.Fatalf("owner request: status %d", rec.Code)
+	}
+	if lease != 0 || owner != 1 {
+		t.Errorf("the owner's request went through the lease forwarder %d and the owner's %d times, want 0 and 1", lease, owner)
+	}
+	if rec := g.serve(get(t, "/scene/"+scene+"/stream", g.sign(claims(allActions...)))); rec.Code != http.StatusOK {
+		t.Fatalf("lease request: status %d", rec.Code)
+	}
+	if lease != 1 || owner != 1 {
+		t.Errorf("the lease's request went through the lease forwarder %d and the owner's %d times, want 1 and 0", lease, owner-1)
+	}
+}
+
 func TestALeaseDoesNotUnlockThePassThrough(t *testing.T) {
 	g := newOwnerGateway(t, nil, func(*Config) {})
 	token := g.sign(claims(allActions...))

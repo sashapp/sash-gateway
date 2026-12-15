@@ -33,10 +33,32 @@ const apiKeyParameter = "apikey"
 // either. Failures are logged to logger without the request's headers, and answered with a
 // plain 502.
 func New(target *url.URL, apiKey string, logger *slog.Logger) http.Handler {
+	return newProxy(target, apiKey, logger, false)
+}
+
+// ForOwner returns a handler that forwards like New, except that StashApp is told the address the
+// client reached the gateway by: the client's Host is forwarded in place of target's, and
+// X-Forwarded-Proto states the scheme. StashApp builds the URLs it hands out — streams, previews,
+// screenshots — from those two, so they address the gateway rather than target, which the client
+// may well not be able to reach.
+//
+// It is meant for the owner pass-through, whose client has proved it holds the api key before
+// anything is forwarded, so a forged Host or scheme only gives that client wrong URLs.
+func ForOwner(target *url.URL, apiKey string, logger *slog.Logger) http.Handler {
+	return newProxy(target, apiKey, logger, true)
+}
+
+// newProxy builds the handler New and ForOwner describe, telling StashApp the client's address
+// when asAddressed is set.
+func newProxy(target *url.URL, apiKey string, logger *slog.Logger, asAddressed bool) http.Handler {
 	redactor := newRedactor(apiKey)
 	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(target)
+			if asAddressed {
+				r.Out.Host = r.In.Host
+				r.Out.Header.Set(forwardedProtoHeader, scheme(r.In))
+			}
 			r.Out.Header.Del(APIKeyHeader)
 			if apiKey != "" {
 				r.Out.Header.Set(APIKeyHeader, apiKey)
@@ -91,6 +113,23 @@ func (w *redactingWriter) WriteHeader(code int) {
 // through.
 func (w *redactingWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
+}
+
+// forwardedProtoHeader is the header StashApp reads the scheme of the URLs it builds from.
+const forwardedProtoHeader = "X-Forwarded-Proto"
+
+// scheme returns the scheme the client reached the gateway by: the one the proxy in front of the
+// gateway stated, when it stated http or https, and otherwise the one of the gateway's own
+// connection.
+func scheme(r *http.Request) string {
+	switch stated := r.Header.Get(forwardedProtoHeader); stated {
+	case "http", "https":
+		return stated
+	}
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
 }
 
 var (
